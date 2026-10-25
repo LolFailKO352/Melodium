@@ -25,6 +25,7 @@
         <converters:BoolToDoubleConverter x:Key="BoolToHaloOpacity" TrueValue="0.30" FalseValue="0.0" />
         <converters:BoolToDoubleConverter x:Key="BoolToArtGlowOpacity" TrueValue="0.45" FalseValue="0.0" />
         <converters:BoolToBrushConverter x:Key="BoolToAccentOrPrimary" TrueBrush="{StaticResource MelodiumAccentBrush}" FalseBrush="{ThemeResource TextFillColorPrimaryBrush}" />
+        <converters:DoubleToPercentageConverter x:Key="DoubleToPercentage" />
 
         <SolidColorBrush x:Key="MelodiumAccentBrush" Color="#28C6D0" />
         <SolidColorBrush x:Key="MelodiumCardBorderBrush" Color="#2D2F3C" />
@@ -750,7 +751,12 @@
                         </Grid.ChildrenTransitions>
 
                         <!-- VIEW: HOME -->
-                        <ScrollViewer Visibility="{x:Bind ViewModel.CurrentView, Mode=OneWay, Converter={StaticResource StringToVis}, ConverterParameter='Home'}" VerticalScrollBarVisibility="Auto">
+                        <ScrollViewer Visibility="{x:Bind ViewModel.CurrentView, Mode=OneWay, Converter={StaticResource StringToVis}, ConverterParameter='Home'}"
+                                      VerticalScrollBarVisibility="Auto"
+                                      VerticalScrollMode="Enabled"
+                                      HorizontalScrollBarVisibility="Disabled"
+                                      HorizontalScrollMode="Disabled"
+                                      IsVerticalScrollChainingEnabled="True">
                             <StackPanel Spacing="28" Padding="0,0,0,32">
                                 
                                 <!-- Cross-Device Playback Resume Banner (Microsoft Store Notification Style) -->
@@ -970,33 +976,58 @@
                                 </Grid>
 
                                 <!-- 2. QUICK MOOD PILLS (YouTube Music Style) -->
-                                <ScrollViewer HorizontalScrollBarVisibility="Auto"
-                                              VerticalScrollBarVisibility="Disabled"
-                                              HorizontalScrollMode="Enabled"
-                                              VerticalScrollMode="Disabled"
-                                              PointerWheelChanged="OnHorizontalScrollViewerPointerWheelChanged">
-                                    <ItemsRepeater ItemsSource="{x:Bind ViewModel.MoodFilters, Mode=OneWay}">
-                                        <ItemsRepeater.Layout>
-                                            <StackLayout Orientation="Horizontal" Spacing="8" />
-                                        </ItemsRepeater.Layout>
-                                        <ItemsRepeater.ItemTemplate>
-                                            <DataTemplate x:DataType="models:MoodFilterModel">
-                                                <Button Style="{StaticResource MoodChipButtonStyle}"
-                                                        Tag="{x:Bind}" DataContext="{x:Bind}" Click="OnMoodFilterClick"
-                                                        Background="{x:Bind IsSelected, Mode=OneWay, Converter={StaticResource BoolToChipBg}}"
-                                                        BorderBrush="{x:Bind IsSelected, Mode=OneWay, Converter={StaticResource BoolToChipBorder}}">
-                                                    <StackPanel Orientation="Horizontal" Spacing="6">
-                                                        <TextBlock Text="{x:Bind Icon}" FontSize="12" VerticalAlignment="Center"
-                                                                   Foreground="{x:Bind IsSelected, Mode=OneWay, Converter={StaticResource BoolToChipFg}}" />
-                                                        <TextBlock Text="{x:Bind Title}" FontSize="12" VerticalAlignment="Center"
-                                                                   FontWeight="{x:Bind IsSelected, Mode=OneWay, Converter={StaticResource BoolToFontWeight}}"
-                                                                   Foreground="{x:Bind IsSelected, Mode=OneWay, Converter={StaticResource BoolToChipFg}}" />
-                                                    </StackPanel>
-                                                </Button>
-                                            </DataTemplate>
-                                        </ItemsRepeater.ItemTemplate>
-                                    </ItemsRepeater>
-                                </ScrollViewer>
+                                <Grid ColumnDefinitions="Auto, *, Auto" ColumnSpacing="6" VerticalAlignment="Center">
+                                    <Button Grid.Column="0"
+                                            x:Name="MoodPillsPrevBtn"
+                                            Click="OnMoodPillsPrevClick"
+                                            Style="{StaticResource SectionPaginationButtonStyle}"
+                                            ToolTipService.ToolTip="Předchozí"
+                                            Visibility="Collapsed">
+                                        <FontIcon Glyph="&#xE76B;" FontSize="11" />
+                                    </Button>
+
+                                    <ScrollViewer Grid.Column="1"
+                                                  x:Name="MoodPillsScrollViewer"
+                                                  HorizontalScrollBarVisibility="Hidden"
+                                                  VerticalScrollBarVisibility="Disabled"
+                                                  HorizontalScrollMode="Enabled"
+                                                  VerticalScrollMode="Disabled"
+                                                  PointerWheelChanged="OnHorizontalScrollViewerPointerWheelChanged"
+                                                  Loaded="OnMoodPillsScrollViewerLoaded"
+                                                  SizeChanged="OnMoodPillsScrollViewerSizeChanged"
+                                                  ViewChanged="OnMoodPillsScrollViewerViewChanged">
+                                        <ItemsRepeater ItemsSource="{x:Bind ViewModel.MoodFilters, Mode=OneWay}">
+                                            <ItemsRepeater.Layout>
+                                                <StackLayout Orientation="Horizontal" Spacing="8" />
+                                            </ItemsRepeater.Layout>
+                                            <ItemsRepeater.ItemTemplate>
+                                                <DataTemplate x:DataType="models:MoodFilterModel">
+                                                    <Button Style="{StaticResource MoodChipButtonStyle}"
+                                                            Tag="{x:Bind}" DataContext="{x:Bind}" Click="OnMoodFilterClick"
+                                                            Background="{x:Bind IsSelected, Mode=OneWay, Converter={StaticResource BoolToChipBg}}"
+                                                            BorderBrush="{x:Bind IsSelected, Mode=OneWay, Converter={StaticResource BoolToChipBorder}}">
+                                                        <StackPanel Orientation="Horizontal" Spacing="6">
+                                                            <TextBlock Text="{x:Bind Icon}" FontSize="12" VerticalAlignment="Center"
+                                                                       Foreground="{x:Bind IsSelected, Mode=OneWay, Converter={StaticResource BoolToChipFg}}" />
+                                                            <TextBlock Text="{x:Bind Title}" FontSize="12" VerticalAlignment="Center"
+                                                                       FontWeight="{x:Bind IsSelected, Mode=OneWay, Converter={StaticResource BoolToFontWeight}}"
+                                                                       Foreground="{x:Bind IsSelected, Mode=OneWay, Converter={StaticResource BoolToChipFg}}" />
+                                                        </StackPanel>
+                                                    </Button>
+                                                </DataTemplate>
+                                            </ItemsRepeater.ItemTemplate>
+                                        </ItemsRepeater>
+                                    </ScrollViewer>
+
+                                    <Button Grid.Column="2"
+                                            x:Name="MoodPillsNextBtn"
+                                            Click="OnMoodPillsNextClick"
+                                            Style="{StaticResource SectionPaginationButtonStyle}"
+                                            ToolTipService.ToolTip="Další"
+                                            Visibility="Collapsed">
+                                        <FontIcon Glyph="&#xE76C;" FontSize="11" />
+                                    </Button>
+                                </Grid>
 
                                 <ProgressBar IsIndeterminate="True" Visibility="{x:Bind ViewModel.IsBusy, Mode=OneWay, Converter={StaticResource BoolToVis}}" Height="3" />
 
@@ -1148,25 +1179,42 @@
                                     <ItemsRepeater.ItemTemplate>
                                         <DataTemplate x:DataType="models:HomeSectionModel">
                                             <StackPanel Spacing="14">
-                                                <!-- Section Header -->
-                                                <StackPanel Spacing="2">
-                                                    <TextBlock Text="{x:Bind Strapline}"
-                                                               FontSize="11"
-                                                               FontWeight="SemiBold"
-                                                               CharacterSpacing="60"
-                                                               Foreground="{StaticResource MelodiumAccentBrush}"
-                                                               Visibility="{x:Bind Strapline, Converter={StaticResource NullToVis}}" />
-                                                    <TextBlock Text="{x:Bind Title}"
-                                                               FontSize="22"
-                                                               FontWeight="Bold" />
-                                                </StackPanel>
+                                                <!-- Section Header with Overflow Navigation Chevrons -->
+                                                <Grid ColumnDefinitions="*, Auto">
+                                                    <StackPanel Grid.Column="0" Spacing="2">
+                                                        <TextBlock Text="{x:Bind Strapline}"
+                                                                   FontSize="11"
+                                                                   FontWeight="SemiBold"
+                                                                   CharacterSpacing="60"
+                                                                   Foreground="{StaticResource MelodiumAccentBrush}"
+                                                                   Visibility="{x:Bind Strapline, Converter={StaticResource NullToVis}}" />
+                                                        <TextBlock Text="{x:Bind Title}"
+                                                                   FontSize="22"
+                                                                   FontWeight="Bold" />
+                                                    </StackPanel>
+                                                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                                        <Button Click="OnHomeSectionPrevClick"
+                                                                Style="{StaticResource SectionPaginationButtonStyle}"
+                                                                ToolTipService.ToolTip="Předchozí">
+                                                            <FontIcon Glyph="&#xE76B;" FontSize="11" />
+                                                        </Button>
+                                                        <Button Click="OnHomeSectionNextClick"
+                                                                Style="{StaticResource SectionPaginationButtonStyle}"
+                                                                ToolTipService.ToolTip="Další">
+                                                            <FontIcon Glyph="&#xE76C;" FontSize="11" />
+                                                        </Button>
+                                                    </StackPanel>
+                                                </Grid>
 
                                                 <!-- Horizontal Carousel of items -->
-                                                <ScrollViewer HorizontalScrollBarVisibility="Auto"
+                                                <ScrollViewer HorizontalScrollBarVisibility="Hidden"
                                                               VerticalScrollBarVisibility="Disabled"
                                                               HorizontalScrollMode="Enabled"
                                                               VerticalScrollMode="Disabled"
-                                                              PointerWheelChanged="OnHorizontalScrollViewerPointerWheelChanged">
+                                                              PointerWheelChanged="OnHorizontalScrollViewerPointerWheelChanged"
+                                                              Loaded="OnSectionScrollViewerLoaded"
+                                                              SizeChanged="OnSectionScrollViewerSizeChanged"
+                                                              ViewChanged="OnSectionScrollViewerViewChanged">
                                                     <ItemsRepeater ItemsSource="{x:Bind Items}">
                                                         <ItemsRepeater.Layout>
                                                             <StackLayout Orientation="Horizontal" Spacing="14" />
@@ -1629,12 +1677,17 @@
                                         </RadioButtons>
                                     </StackPanel>
 
-                                    <Button Grid.Column="1" HorizontalAlignment="Right" Click="OnCreatePlaylistClick" Visibility="{x:Bind ViewModel.LibraryTab, Mode=OneWay, Converter={StaticResource StringToVis}, ConverterParameter='Playlists'}">
-                                        <StackPanel Orientation="Horizontal" Spacing="8">
-                                            <FontIcon Glyph="&#xE710;" FontSize="14" />
-                                            <TextBlock Text="Nový playlist" />
-                                        </StackPanel>
-                                    </Button>
+                                    <StackPanel Grid.Column="1" HorizontalAlignment="Right" Orientation="Horizontal" Spacing="8">
+                                        <Button Command="{x:Bind ViewModel.RefreshLibraryCommand}" Style="{StaticResource SectionPaginationButtonStyle}" ToolTipService.ToolTip="Obnovit knihovnu">
+                                            <FontIcon Glyph="&#xE72C;" FontSize="13" />
+                                        </Button>
+                                        <Button Click="OnCreatePlaylistClick" Visibility="{x:Bind ViewModel.LibraryTab, Mode=OneWay, Converter={StaticResource StringToVis}, ConverterParameter='Playlists'}">
+                                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                                <FontIcon Glyph="&#xE710;" FontSize="14" />
+                                                <TextBlock Text="Nový playlist" />
+                                            </StackPanel>
+                                        </Button>
+                                    </StackPanel>
                                 </Grid>
 
                                 <!-- Tab Contents -->
@@ -2571,6 +2624,7 @@
                             Minimum="0" Maximum="1" StepFrequency="0.01"
                             Value="{x:Bind ViewModel.Volume, Mode=TwoWay}"
                             Width="85" VerticalAlignment="Center"
+                            ThumbToolTipValueConverter="{StaticResource DoubleToPercentage}"
                             ToolTipService.ToolTip="{x:Bind ViewModel.VolumePercentageText, Mode=OneWay}" />
 
                     <Button Command="{x:Bind ViewModel.ToggleFullScreenPlayerCommand}"
@@ -2747,6 +2801,7 @@
                                 Minimum="0" Maximum="1" StepFrequency="0.01"
                                 Value="{x:Bind ViewModel.Volume, Mode=TwoWay}"
                                 Width="200" VerticalAlignment="Center"
+                                ThumbToolTipValueConverter="{StaticResource DoubleToPercentage}"
                                 ToolTipService.ToolTip="{x:Bind ViewModel.VolumePercentageText, Mode=OneWay}" />
                     </StackPanel>
                 </StackPanel>

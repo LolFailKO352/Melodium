@@ -253,3 +253,32 @@ public class StringToImageSourceConverter : IValueConverter
 
     public object ConvertBack(object? value, Type targetType, object? parameter, string language) => throw new NotImplementedException();
 }
+
+public class DoubleToPercentageConverter : IValueConverter
+{
+    public object Convert(object value, Type targetType, object parameter, string language)
+    {
+        if (value is double d)
+        {
+            return $"{(int)Math.Round(d * 100)} %";
+        }
+        if (value is float f)
+        {
+            return $"{(int)Math.Round(f * 100)} %";
+        }
+        return "0 %";
+    }
+
+    public object ConvertBack(object value, Type targetType, object parameter, string language)
+    {
+        if (value is string s)
+        {
+            s = s.Replace("%", "").Trim();
+            if (double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double parsed))
+            {
+                return parsed / 100.0;
+            }
+        }
+        return 0.0;
+    }
+}

@@ -108,7 +108,7 @@ public partial class MainViewModel : ObservableObject
     // --- Aktualizace aplikace ---
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(AppVersionDisplay))]
-    public partial string CurrentAppVersion { get; set; } = "1.8.0";
+    public partial string CurrentAppVersion { get; set; } = "1.9.0";
 
     public string AppVersionDisplay => $"Version {CurrentAppVersion} (Windows App SDK)";
 
@@ -1143,6 +1143,10 @@ public partial class MainViewModel : ObservableObject
         {
             _ = LoadExploreDataAsync();
         }
+        else if (viewName == "Library")
+        {
+            _ = LoadLibraryAsync();
+        }
     }
 
     [RelayCommand]
@@ -1482,6 +1486,7 @@ public partial class MainViewModel : ObservableObject
                 }
 
                 StatusMessage = $"Playlist '{title}' byl úspěšně vytvořen na YouTube Music.";
+                _ = Task.Run(RefreshLibrarySilentlyAsync);
                 return newPlaylist;
             }
             else
@@ -1636,6 +1641,7 @@ public partial class MainViewModel : ObservableObject
             if (success)
             {
                 StatusMessage = $"Skladba '{song.Title}' byla úspěšně odebrána z playlistu.";
+                _ = Task.Run(RefreshLibrarySilentlyAsync);
             }
             else
             {
@@ -1709,6 +1715,7 @@ public partial class MainViewModel : ObservableObject
             CurrentPlaylistSongs.Add(song);
             CurrentPlaylist.SongCount = CurrentPlaylistSongs.Count;
             StatusMessage = $"Skladba '{song.Title}' byla úspěšně přidána do playlistu.";
+            _ = Task.Run(RefreshLibrarySilentlyAsync);
         }
         else
         {
@@ -1759,6 +1766,7 @@ public partial class MainViewModel : ObservableObject
             }
             string okMsg = $"Skladba '{song.Title}' byla přidána do '{playlist.Title}'.";
             StatusMessage = okMsg;
+            _ = Task.Run(RefreshLibrarySilentlyAsync);
             return (true, false, okMsg);
         }
         else
@@ -2826,6 +2834,90 @@ public partial class MainViewModel : ObservableObject
         }
     }
 
+    [RelayCommand]
+    public async Task RefreshLibraryAsync()
+    {
+        await LoadLibraryAsync();
+    }
+
+    private readonly SemaphoreSlim _libraryRefreshLock = new(1, 1);
+
+    public async Task RefreshLibrarySilentlyAsync()
+    {
+        if (!await _libraryRefreshLock.WaitAsync(0))
+        {
+            return;
+        }
+
+        try
+        {
+            await Task.Delay(500);
+            await _ytService.EnsureInitializedAsync();
+
+            var playlistsTask = _ytService.GetLibraryPlaylistsAsync();
+            var likedTask = _ytService.GetLikedSongsAsync();
+            var songsTask = _ytService.GetLibrarySongsAsync();
+            var albumsTask = _ytService.GetLibraryAlbumsAsync();
+            var artistsTask = _ytService.GetLibraryArtistsAsync();
+
+            await Task.WhenAll(playlistsTask, likedTask, songsTask, albumsTask, artistsTask);
+
+            var playlists = await playlistsTask;
+            var likedDetails = await likedTask;
+            var songs = await songsTask;
+            var albums = await albumsTask;
+            var artists = await artistsTask;
+
+            MainThread.BeginInvokeOnMainThread(() =>
+            {
+                if (likedDetails?.Songs != null)
+                {
+                    LikedSongs.Clear();
+                    foreach (var ls in likedDetails.Songs) LikedSongs.Add(ls);
+                    LikedSongsCount = likedDetails.Playlist.SongCount > 0 ? likedDetails.Playlist.SongCount : LikedSongs.Count;
+                }
+
+                if (playlists != null && playlists.Count > 0)
+                {
+                    LibraryPlaylists.Clear();
+                    foreach (var p in playlists) LibraryPlaylists.Add(p);
+                    UpdateEditablePlaylists();
+                }
+
+                if (songs != null && songs.Count > 0)
+                {
+                    LibrarySongs.Clear();
+                    foreach (var s in songs) LibrarySongs.Add(s);
+                }
+                else if (LikedSongs.Count > 0)
+                {
+                    LibrarySongs.Clear();
+                    foreach (var ls in LikedSongs) LibrarySongs.Add(ls);
+                }
+
+                if (albums != null && albums.Count > 0)
+                {
+                    LibraryAlbums.Clear();
+                    foreach (var a in albums) LibraryAlbums.Add(a);
+                }
+
+                if (artists != null && artists.Count > 0)
+                {
+                    LibraryArtists.Clear();
+                    foreach (var art in artists) LibraryArtists.Add(art);
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[RefreshLibrarySilently] Error: {ex.Message}");
+        }
+        finally
+        {
+            _libraryRefreshLock.Release();
+        }
+    }
+
     public async Task GenerateLibraryRecommendationsAsync(List<SongModel> userSongs, List<ArtistModel> userArtists, List<AlbumModel> userAlbums, List<PlaylistModel> userPlaylists)
     {
         // Původní kontrola byla: if (userSongs == null || userSongs.Count == 0) return;
@@ -3067,13 +3159,35 @@ public partial class MainViewModel : ObservableObject
         if (song.IsLiked)
         {
             StatusMessage = $"Přidáno do Oblíbených ❤️: {song.Title}";
+            if (!LikedSongs.Any(s => s.VideoId == song.VideoId))
+            {
+                LikedSongs.Insert(0, song);
+                LikedSongsCount = LikedSongs.Count;
+            }
+            if (!LibrarySongs.Any(s => s.VideoId == song.VideoId))
+            {
+                LibrarySongs.Insert(0, song);
+            }
             await _ytService.LikeSongAsync(song.VideoId);
         }
         else
         {
             StatusMessage = $"Odebráno z Oblíbených: {song.Title}";
+            var existingLiked = LikedSongs.FirstOrDefault(s => s.VideoId == song.VideoId);
+            if (existingLiked != null)
+            {
+                LikedSongs.Remove(existingLiked);
+                LikedSongsCount = LikedSongs.Count;
+            }
+            var existingLib = LibrarySongs.FirstOrDefault(s => s.VideoId == song.VideoId);
+            if (existingLib != null)
+            {
+                LibrarySongs.Remove(existingLib);
+            }
             await _ytService.RemoveLikeAsync(song.VideoId);
         }
+
+        _ = Task.Run(RefreshLibrarySilentlyAsync);
     }
 
     [RelayCommand]
@@ -3081,8 +3195,17 @@ public partial class MainViewModel : ObservableObject
     {
         if (CurrentSong == null) return;
         var song = CurrentSong;
+        song.IsLiked = false;
+        IsCurrentSongLiked = false;
+        var existingLiked = LikedSongs.FirstOrDefault(s => s.VideoId == song.VideoId);
+        if (existingLiked != null)
+        {
+            LikedSongs.Remove(existingLiked);
+            LikedSongsCount = LikedSongs.Count;
+        }
         StatusMessage = $"Skladba '{song.Title}' označena jako Nelíbí se 👎";
         await _ytService.DislikeSongAsync(song.VideoId);
+        _ = Task.Run(RefreshLibrarySilentlyAsync);
         await PlayNextSongAsync();
     }
 

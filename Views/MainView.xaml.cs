@@ -508,17 +508,203 @@ public sealed partial class MainView : UserControl
         if (sender is ScrollViewer sv)
         {
             var pointerPoint = e.GetCurrentPoint(sv);
-            int delta = pointerPoint.Properties.MouseWheelDelta;
-            if (delta != 0)
+            bool isHorizontalWheel = pointerPoint.Properties.IsHorizontalMouseWheel;
+            bool isShiftDown = (e.KeyModifiers & Windows.System.VirtualKeyModifiers.Shift) == Windows.System.VirtualKeyModifiers.Shift;
+
+            // Pouze při držení Shiftu nebo horizontálním naklonění kolečka myši posouváme horizontální kontejner.
+            // Běžné vertikální kolečko necháme probublat výše, aby vertikální rolování stránky nikdy nezamrzlo.
+            if (isHorizontalWheel || isShiftDown)
             {
-                double scrollStep = 240.0;
-                double targetOffset = sv.HorizontalOffset - (Math.Sign(delta) * scrollStep);
-                targetOffset = Math.Clamp(targetOffset, 0, sv.ScrollableWidth);
-                sv.ChangeView(targetOffset, null, null, disableAnimation: false);
-                e.Handled = true;
+                int delta = pointerPoint.Properties.MouseWheelDelta;
+                if (delta != 0)
+                {
+                    double scrollStep = 240.0;
+                    double targetOffset = sv.HorizontalOffset - (Math.Sign(delta) * scrollStep);
+                    targetOffset = Math.Clamp(targetOffset, 0, sv.ScrollableWidth);
+                    if (Math.Abs(targetOffset - sv.HorizontalOffset) > 0.5)
+                    {
+                        sv.ChangeView(targetOffset, null, null, disableAnimation: false);
+                        e.Handled = true;
+                    }
+                }
             }
         }
     }
+
+    #region Mood Pills Navigation
+    private void UpdateMoodPillsNavButtons()
+    {
+        if (MoodPillsScrollViewer == null || MoodPillsPrevBtn == null || MoodPillsNextBtn == null) return;
+
+        bool hasOverflow = MoodPillsScrollViewer.ScrollableWidth > 1.0;
+        if (!hasOverflow)
+        {
+            MoodPillsPrevBtn.Visibility = Visibility.Collapsed;
+            MoodPillsNextBtn.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        MoodPillsPrevBtn.Visibility = Visibility.Visible;
+        MoodPillsNextBtn.Visibility = Visibility.Visible;
+        MoodPillsPrevBtn.IsEnabled = MoodPillsScrollViewer.HorizontalOffset > 1.0;
+        MoodPillsNextBtn.IsEnabled = MoodPillsScrollViewer.HorizontalOffset < (MoodPillsScrollViewer.ScrollableWidth - 1.0);
+    }
+
+    private void OnMoodPillsScrollViewerLoaded(object sender, RoutedEventArgs e)
+    {
+        UpdateMoodPillsNavButtons();
+        MoodPillsScrollViewer?.DispatcherQueue?.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        {
+            UpdateMoodPillsNavButtons();
+        });
+    }
+
+    private void OnMoodPillsScrollViewerSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        UpdateMoodPillsNavButtons();
+    }
+
+    private void OnMoodPillsScrollViewerViewChanged(object sender, ScrollViewerViewChangedEventArgs e)
+    {
+        UpdateMoodPillsNavButtons();
+    }
+
+    private void OnMoodPillsPrevClick(object sender, RoutedEventArgs e)
+    {
+        if (MoodPillsScrollViewer != null)
+        {
+            double step = Math.Max(220.0, MoodPillsScrollViewer.ViewportWidth * 0.65);
+            double target = Math.Max(0, MoodPillsScrollViewer.HorizontalOffset - step);
+            MoodPillsScrollViewer.ChangeView(target, null, null, disableAnimation: false);
+        }
+    }
+
+    private void OnMoodPillsNextClick(object sender, RoutedEventArgs e)
+    {
+        if (MoodPillsScrollViewer != null)
+        {
+            double step = Math.Max(220.0, MoodPillsScrollViewer.ViewportWidth * 0.65);
+            double target = Math.Min(MoodPillsScrollViewer.ScrollableWidth, MoodPillsScrollViewer.HorizontalOffset + step);
+            MoodPillsScrollViewer.ChangeView(target, null, null, disableAnimation: false);
+        }
+    }
+    #endregion
+
+    #region Dynamic Home Sections Navigation
+    private void UpdateSectionNavButtons(ScrollViewer sv)
+    {
+        if (sv?.Parent is Panel sectionPanel)
+        {
+            foreach (var child in sectionPanel.Children)
+            {
+                if (child is Grid headerGrid)
+                {
+                    foreach (var headerChild in headerGrid.Children)
+                    {
+                        if (headerChild is StackPanel navPanel && Grid.GetColumn(navPanel) == 1)
+                        {
+                            bool hasOverflow = sv.ScrollableWidth > 1.0;
+                            navPanel.Visibility = hasOverflow ? Visibility.Visible : Visibility.Collapsed;
+                            if (hasOverflow && navPanel.Children.Count >= 2)
+                            {
+                                if (navPanel.Children[0] is Button prevBtn)
+                                {
+                                    prevBtn.IsEnabled = sv.HorizontalOffset > 1.0;
+                                }
+                                if (navPanel.Children[1] is Button nextBtn)
+                                {
+                                    nextBtn.IsEnabled = sv.HorizontalOffset < (sv.ScrollableWidth - 1.0);
+                                }
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private void OnSectionScrollViewerLoaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is ScrollViewer sv)
+        {
+            UpdateSectionNavButtons(sv);
+            sv.DispatcherQueue?.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+            {
+                UpdateSectionNavButtons(sv);
+            });
+        }
+    }
+
+    private void OnSectionScrollViewerSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (sender is ScrollViewer sv)
+        {
+            UpdateSectionNavButtons(sv);
+        }
+    }
+
+    private void OnSectionScrollViewerViewChanged(object sender, ScrollViewerViewChangedEventArgs e)
+    {
+        if (sender is ScrollViewer sv)
+        {
+            UpdateSectionNavButtons(sv);
+        }
+    }
+
+    private ScrollViewer? FindSectionScrollViewerFromButton(Button btn)
+    {
+        if (btn?.Parent is FrameworkElement navPanel &&
+            navPanel.Parent is FrameworkElement headerGrid &&
+            headerGrid.Parent is Panel sectionPanel)
+        {
+            foreach (var child in sectionPanel.Children)
+            {
+                if (child is ScrollViewer sv)
+                {
+                    return sv;
+                }
+            }
+        }
+        return null;
+    }
+
+    private void OnHomeSectionPrevClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button btn)
+        {
+            var sv = FindSectionScrollViewerFromButton(btn);
+            if (sv != null)
+            {
+                double cardStep = 174.0;
+                double step = sv.ViewportWidth > cardStep
+                    ? Math.Max(cardStep, (Math.Floor(sv.ViewportWidth / cardStep) - 1) * cardStep)
+                    : cardStep * 3;
+                if (step <= 0) step = cardStep * 3;
+                double target = Math.Max(0, sv.HorizontalOffset - step);
+                sv.ChangeView(target, null, null, disableAnimation: false);
+            }
+        }
+    }
+
+    private void OnHomeSectionNextClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button btn)
+        {
+            var sv = FindSectionScrollViewerFromButton(btn);
+            if (sv != null)
+            {
+                double cardStep = 174.0;
+                double step = sv.ViewportWidth > cardStep
+                    ? Math.Max(cardStep, (Math.Floor(sv.ViewportWidth / cardStep) - 1) * cardStep)
+                    : cardStep * 3;
+                if (step <= 0) step = cardStep * 3;
+                double target = Math.Min(sv.ScrollableWidth, sv.HorizontalOffset + step);
+                sv.ChangeView(target, null, null, disableAnimation: false);
+            }
+        }
+    }
+    #endregion
 
     private void OnHeroPrevClick(object sender, RoutedEventArgs e)
     {

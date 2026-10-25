@@ -4,30 +4,43 @@ All notable changes to **Melodium** are documented in this file. The format is b
 
 ---
 
-## [1.8.0] – 2026-10-22
+## [1.9.0] – 2026-10-22
 
 ### 🔊 Audio & Volume Control
+- **Volume Slider Percentage Tooltips**:
+  - The thumb tooltip displayed when dragging or adjusting the volume slider in both the bottom player bar and the fullscreen overlay now presents the volume as an exact percentage (e.g. `75 %`) instead of raw decimals.
 - **Mouse Wheel Volume Scrolling**:
   - Added intuitive volume adjustment by rolling the mouse wheel over the bottom player volume slider or mute button.
   - Fullscreen player support: adjust volume with the mouse wheel directly over the fullscreen volume slider, mute button, or anywhere across the large album artwork.
-  - Precise 2% volume increments per wheel notch with smooth clamping between 0% and 100%.
+  - Precise volume increments per wheel notch with smooth clamping between 0% and 100%.
   - **Fullscreen Volume OSD**: Scrolling over the album art or controls displays a sleek on-screen volume pill indicating the current percentage and mute state, which automatically fades out after adjustment.
 
 ### 🎮 Discord Rich Presence
-- **Dynamic Track Status & Album Artwork**:
-  - Live Discord profile status now displays the currently playing track title, artist name, and synchronized elapsed/remaining timestamps.
+- **Dynamic Track Status & Track Elapsed Timer**:
+  - Live Discord profile status now displays the currently playing track title, artist name, and synchronized elapsed track timer (`🎮 MM:SS`).
   - Renders high-resolution album cover artwork directly in the Discord status activity card.
-  - **Player State & Session Restoration Mirroring**: Identically reflects the player's active state into Discord RPC — including restored songs from previous sessions with their exact position, duration, and paused state without delays or default placeholder glitches.
+  - **Player State & Session Restoration Mirroring**: Identically reflects the player's active state into Discord RPC — including restored songs from previous sessions starting fresh at `0:00`, total duration, and clean formatting without character encoding issues.
   - **Auto-Reconnect**: Seamlessly detects and connects to Discord even if Discord is launched after Melodium.
 
-### 🎨 Fluent Motion & Animations
+### 🛡️ Desktop & System Integration
+- **Single-Instance Application**:
+  - Melodium now runs strictly as a single instance across the entire system. Attempting to launch a second instance automatically restores and brings the existing instance (even if hidden in the tray or minimized) to the foreground with active focus.
+
+### 🎨 Fluent Navigation & Home Screen Experience
+- **Scrollbar-Free Clean Design & Overflow Navigation Arrows**:
+  - Removed clunky horizontal scrollbars from the home screen (`Quick Mood Pills` and dynamic music sections) for a clean, modern interface.
+  - Added dedicated navigation arrow buttons (`<` and `>`) styled to Windows 11 Fluent guidelines that automatically appear whenever content overflows the viewport and gracefully disable when reaching either end.
+  - Fluid animated horizontal card and mood pill pagination aligned to card boundaries.
+- **Reliable Smooth Page Scrolling**:
+  - Fixed an issue where vertical page scrolling would occasionally hitch, freeze, or get stuck when hovering over horizontal rows. Normal mouse wheel scrolling now smoothly navigates the home page without interruption, while horizontal scrolling is handled via arrows and Shift + Wheel.
 - **Natural Deceleration Transitions (`CircleEase.EaseOut`)**:
   - Upgraded carousel transitions with hardware-accelerated circular deceleration curves for instantaneous response and velvety smooth stops.
   - Smooth slide and crossfade animations for Homepage Hero Spotlight carousel, Trending Songs, and Trending Albums pagination.
   - Fluid open and close transitions for the fullscreen player overlay.
-  - Smooth horizontal mouse-wheel scrolling for Quick Mood pills and dynamic home sections.
 
-### 🚀 Update Experience & Changelog
+---
+
+## [1.8.0] – 2026-10-08
 - **Scrollable Changelog / Release Notes**:
   - When an update with extensive release notes is available, the changelog is now displayed inside a smoothly scrollable `ScrollViewer` container.
   - Users can easily scroll through long release notes both in the Settings view and directly within the top update notification banner (InfoBar).

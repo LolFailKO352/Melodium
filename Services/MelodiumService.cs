@@ -875,7 +875,31 @@ namespace Melodium.Services
             var results = new List<SongModel>();
             try
             {
-                var songs = await _client.GetLibrarySongsAsync();
+                await EnsureInitializedAsync();
+                var body = new
+                {
+                    context = CreateInnertubeContext(),
+                    browseId = "FEmusic_library_corpus_track_types"
+                };
+                var root = await PostInnertubeAsync("browse", body);
+                if (root != null)
+                {
+                    ExtractSongsFromNode(root, results);
+                    string? ctoken = ExtractContinuationToken(root);
+                    int maxPages = 25;
+                    while (!string.IsNullOrEmpty(ctoken) && maxPages-- > 0)
+                    {
+                        var contBody = new { context = CreateInnertubeContext() };
+                        var contRoot = await PostInnertubeAsync($"browse?continuation={ctoken}", contBody);
+                        if (contRoot == null) break;
+
+                        var contContents = contRoot?["continuationContents"] ?? contRoot;
+                        ExtractSongsFromNode(contContents, results);
+                        ctoken = ExtractContinuationToken(contContents);
+                    }
+                }
+
+                var songs = results.Count == 0 ? await _client.GetLibrarySongsAsync() : null;
                 if (songs != null)
                 {
                     foreach (var song in songs)
@@ -925,6 +949,19 @@ namespace Melodium.Services
                 if (root != null)
                 {
                     ExtractPlaylistsFromNode(root, results, seenIds);
+
+                    string? ctoken = ExtractContinuationToken(root);
+                    int maxPages = 20;
+                    while (!string.IsNullOrEmpty(ctoken) && maxPages-- > 0)
+                    {
+                        var contBody = new { context = CreateInnertubeContext() };
+                        var contRoot = await PostInnertubeAsync($"browse?continuation={ctoken}", contBody);
+                        if (contRoot == null) break;
+
+                        var contContents = contRoot?["continuationContents"] ?? contRoot;
+                        ExtractPlaylistsFromNode(contContents, results, seenIds);
+                        ctoken = ExtractContinuationToken(contContents);
+                    }
                 }
 
                 // 2. Pokud nic nenačteno, zkusit přistávací stránku knihovny
@@ -939,6 +976,19 @@ namespace Melodium.Services
                     if (landingRoot != null)
                     {
                         ExtractPlaylistsFromNode(landingRoot, results, seenIds);
+
+                        string? ctokenLanding = ExtractContinuationToken(landingRoot);
+                        int maxPagesLanding = 20;
+                        while (!string.IsNullOrEmpty(ctokenLanding) && maxPagesLanding-- > 0)
+                        {
+                            var contBody = new { context = CreateInnertubeContext() };
+                            var contRoot = await PostInnertubeAsync($"browse?continuation={ctokenLanding}", contBody);
+                            if (contRoot == null) break;
+
+                            var contContents = contRoot?["continuationContents"] ?? contRoot;
+                            ExtractPlaylistsFromNode(contContents, results, seenIds);
+                            ctokenLanding = ExtractContinuationToken(contContents);
+                        }
                     }
                 }
             }
@@ -1007,7 +1057,32 @@ namespace Melodium.Services
             var results = new List<AlbumModel>();
             try
             {
-                var albums = await _client.GetLibraryAlbumsAsync();
+                await EnsureInitializedAsync();
+                var body = new
+                {
+                    context = CreateInnertubeContext(),
+                    browseId = "FEmusic_liked_albums"
+                };
+                var root = await PostInnertubeAsync("browse", body);
+                if (root != null)
+                {
+                    var seenAlbumIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    ExtractAlbumsFromNode(root, results, seenAlbumIds);
+                    string? ctoken = ExtractContinuationToken(root);
+                    int maxPages = 20;
+                    while (!string.IsNullOrEmpty(ctoken) && maxPages-- > 0)
+                    {
+                        var contBody = new { context = CreateInnertubeContext() };
+                        var contRoot = await PostInnertubeAsync($"browse?continuation={ctoken}", contBody);
+                        if (contRoot == null) break;
+
+                        var contContents = contRoot?["continuationContents"] ?? contRoot;
+                        ExtractAlbumsFromNode(contContents, results, seenAlbumIds);
+                        ctoken = ExtractContinuationToken(contContents);
+                    }
+                }
+
+                var albums = results.Count == 0 ? await _client.GetLibraryAlbumsAsync() : null;
                 if (albums != null)
                 {
                     foreach (var album in albums)
@@ -1036,7 +1111,32 @@ namespace Melodium.Services
             var results = new List<ArtistModel>();
             try
             {
-                var artists = await _client.GetLibraryArtistsAsync();
+                await EnsureInitializedAsync();
+                var body = new
+                {
+                    context = CreateInnertubeContext(),
+                    browseId = "FEmusic_library_corpus_artists"
+                };
+                var root = await PostInnertubeAsync("browse", body);
+                if (root != null)
+                {
+                    var seenArtistIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    ExtractArtistsFromNode(root, results, seenArtistIds);
+                    string? ctoken = ExtractContinuationToken(root);
+                    int maxPages = 20;
+                    while (!string.IsNullOrEmpty(ctoken) && maxPages-- > 0)
+                    {
+                        var contBody = new { context = CreateInnertubeContext() };
+                        var contRoot = await PostInnertubeAsync($"browse?continuation={ctoken}", contBody);
+                        if (contRoot == null) break;
+
+                        var contContents = contRoot?["continuationContents"] ?? contRoot;
+                        ExtractArtistsFromNode(contContents, results, seenArtistIds);
+                        ctoken = ExtractContinuationToken(contContents);
+                    }
+                }
+
+                var artists = results.Count == 0 ? await _client.GetLibraryArtistsAsync() : null;
                 if (artists != null)
                 {
                     foreach (var artist in artists)
@@ -1151,6 +1251,29 @@ namespace Melodium.Services
 
                     var songs = new List<SongModel>();
                     ExtractSongsFromNode(root?["contents"], songs);
+
+                    // Načíst všechny další stránky skladeb přes continuations (až 3000 skladeb)
+                    try
+                    {
+                        string? ctoken = ExtractContinuationToken(root?["contents"] ?? root);
+                        int maxPages = 30;
+                        while (!string.IsNullOrEmpty(ctoken) && maxPages-- > 0)
+                        {
+                            var contBody = new { context = CreateInnertubeContext() };
+                            var contRoot = await PostInnertubeAsync($"browse?continuation={ctoken}", contBody);
+                            if (contRoot == null) break;
+
+                            var contContents = contRoot?["continuationContents"];
+                            if (contContents == null) break;
+
+                            ExtractSongsFromNode(contContents, songs);
+                            ctoken = ExtractContinuationToken(contContents);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.WriteLine($"[GetPlaylistDetailsAsync] Chyba při načítání pokračování skladeb: {ex.Message}");
+                    }
 
                     if (!canEdit && songs.Any(s => !string.IsNullOrEmpty(s.SetVideoId)))
                     {
@@ -2392,6 +2515,265 @@ namespace Melodium.Services
                 foreach (var item in arr)
                 {
                     ExtractSongsFromNode(item, results);
+                }
+            }
+        }
+
+        private string? ExtractContinuationToken(System.Text.Json.Nodes.JsonNode? node)
+        {
+            if (node == null) return null;
+
+            if (node is System.Text.Json.Nodes.JsonObject obj)
+            {
+                if (obj.ContainsKey("nextContinuationData"))
+                {
+                    var token = obj["nextContinuationData"]?["continuation"]?.ToString();
+                    if (!string.IsNullOrEmpty(token)) return token;
+                }
+                if (obj.ContainsKey("continuationCommand"))
+                {
+                    var token = obj["continuationCommand"]?["token"]?.ToString();
+                    if (!string.IsNullOrEmpty(token)) return token;
+                }
+                foreach (var prop in obj)
+                {
+                    if (prop.Key == "contents" || prop.Key == "continuations" || prop.Key == "continuationContents" ||
+                        prop.Key.EndsWith("Continuation") || prop.Key.EndsWith("Renderer") || prop.Key == "tabs" || prop.Key == "tabRenderer")
+                    {
+                        var token = ExtractContinuationToken(prop.Value);
+                        if (!string.IsNullOrEmpty(token)) return token;
+                    }
+                }
+            }
+            else if (node is System.Text.Json.Nodes.JsonArray arr)
+            {
+                foreach (var item in arr)
+                {
+                    var token = ExtractContinuationToken(item);
+                    if (!string.IsNullOrEmpty(token)) return token;
+                }
+            }
+
+            return null;
+        }
+
+        private void ExtractAlbumsFromNode(System.Text.Json.Nodes.JsonNode? node, List<AlbumModel> results, HashSet<string>? seenIds = null)
+        {
+            seenIds ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (node == null) return;
+
+            if (node is System.Text.Json.Nodes.JsonObject obj)
+            {
+                if (obj.ContainsKey("musicTwoRowItemRenderer"))
+                {
+                    var renderer = obj["musicTwoRowItemRenderer"];
+                    var browseEndpoint = renderer?["navigationEndpoint"]?["browseEndpoint"];
+                    var browseId = browseEndpoint?["browseId"]?.ToString();
+                    var pageType = browseEndpoint?["browseEndpointContextSupportedConfigs"]?["browseEndpointContextMusicConfig"]?["pageType"]?.ToString();
+
+                    bool isAlbum = !string.IsNullOrEmpty(browseId) &&
+                        (browseId.Contains("MPREb_") || pageType == "MUSIC_PAGE_TYPE_ALBUM" || (browseId.StartsWith("VL") && !browseId.StartsWith("VLPL")));
+
+                    if (isAlbum && !string.IsNullOrEmpty(browseId))
+                    {
+                        if (!seenIds.Contains(browseId))
+                        {
+                            seenIds.Add(browseId);
+                            var titleRuns = renderer?["title"]?["runs"]?.AsArray();
+                            string title = titleRuns != null 
+                                ? string.Join("", titleRuns.Select(r => r?["text"]?.ToString())) 
+                                : renderer?["title"]?["runs"]?[0]?["text"]?.ToString() ?? "Album";
+
+                            var subtitleRuns = renderer?["subtitle"]?["runs"]?.AsArray();
+                            var (artist, _) = ParseArtistRuns(subtitleRuns);
+
+                            int? releaseYear = null;
+                            if (subtitleRuns != null)
+                            {
+                                foreach (var run in subtitleRuns)
+                                {
+                                    var text = run?["text"]?.ToString()?.Trim();
+                                    if (int.TryParse(text, out int y) && y > 1900 && y < 2100)
+                                    {
+                                        releaseYear = y;
+                                        break;
+                                    }
+                                }
+                            }
+
+                            var thumbs = renderer?["thumbnailRenderer"]?["musicThumbnailRenderer"]?["thumbnail"]?["thumbnails"]?.AsArray();
+                            string? thumb = thumbs?.LastOrDefault()?["url"]?.ToString() ?? thumbs?.FirstOrDefault()?["url"]?.ToString();
+
+                            results.Add(new AlbumModel
+                            {
+                                Id = browseId,
+                                Title = title,
+                                ArtistName = artist,
+                                ReleaseYear = releaseYear ?? 0,
+                                ThumbnailUrl = thumb
+                            });
+                        }
+                    }
+                    return;
+                }
+                else if (obj.ContainsKey("musicResponsiveListItemRenderer"))
+                {
+                    var renderer = obj["musicResponsiveListItemRenderer"];
+                    var browseEndpoint = renderer?["navigationEndpoint"]?["browseEndpoint"]
+                                      ?? renderer?["flexColumns"]?[0]?["musicResponsiveListItemFlexColumnRenderer"]?["text"]?["runs"]?[0]?["navigationEndpoint"]?["browseEndpoint"];
+                    var browseId = browseEndpoint?["browseId"]?.ToString();
+                    var pageType = browseEndpoint?["browseEndpointContextSupportedConfigs"]?["browseEndpointContextMusicConfig"]?["pageType"]?.ToString();
+
+                    bool isAlbum = !string.IsNullOrEmpty(browseId) &&
+                        (browseId.Contains("MPREb_") || pageType == "MUSIC_PAGE_TYPE_ALBUM");
+
+                    if (isAlbum && !string.IsNullOrEmpty(browseId))
+                    {
+                        if (!seenIds.Contains(browseId))
+                        {
+                            seenIds.Add(browseId);
+                            var titleRuns = renderer?["flexColumns"]?[0]?["musicResponsiveListItemFlexColumnRenderer"]?["text"]?["runs"]?.AsArray();
+                            string title = titleRuns != null 
+                                ? string.Join("", titleRuns.Select(r => r?["text"]?.ToString())) 
+                                : renderer?["flexColumns"]?[0]?["musicResponsiveListItemFlexColumnRenderer"]?["text"]?["runs"]?[0]?["text"]?.ToString() ?? "Album";
+
+                            var artistRuns = renderer?["flexColumns"]?[1]?["musicResponsiveListItemFlexColumnRenderer"]?["text"]?["runs"]?.AsArray();
+                            var (artist, _) = ParseArtistRuns(artistRuns);
+
+                            var thumbs = renderer?["thumbnail"]?["musicThumbnailRenderer"]?["thumbnail"]?["thumbnails"]?.AsArray();
+                            string? thumb = thumbs?.LastOrDefault()?["url"]?.ToString() ?? thumbs?.FirstOrDefault()?["url"]?.ToString();
+
+                            results.Add(new AlbumModel
+                            {
+                                Id = browseId,
+                                Title = title,
+                                ArtistName = artist,
+                                ThumbnailUrl = thumb
+                            });
+                        }
+                    }
+                    return;
+                }
+
+                foreach (var prop in obj)
+                {
+                    ExtractAlbumsFromNode(prop.Value, results, seenIds);
+                }
+            }
+            else if (node is System.Text.Json.Nodes.JsonArray arr)
+            {
+                foreach (var item in arr)
+                {
+                    ExtractAlbumsFromNode(item, results, seenIds);
+                }
+            }
+        }
+
+        private void ExtractArtistsFromNode(System.Text.Json.Nodes.JsonNode? node, List<ArtistModel> results, HashSet<string>? seenIds = null)
+        {
+            seenIds ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (node == null) return;
+
+            if (node is System.Text.Json.Nodes.JsonObject obj)
+            {
+                if (obj.ContainsKey("musicTwoRowItemRenderer"))
+                {
+                    var renderer = obj["musicTwoRowItemRenderer"];
+                    var browseEndpoint = renderer?["navigationEndpoint"]?["browseEndpoint"];
+                    var browseId = browseEndpoint?["browseId"]?.ToString();
+                    var pageType = browseEndpoint?["browseEndpointContextSupportedConfigs"]?["browseEndpointContextMusicConfig"]?["pageType"]?.ToString();
+
+                    bool isArtist = !string.IsNullOrEmpty(browseId) &&
+                        (browseId.StartsWith("UC") || pageType == "MUSIC_PAGE_TYPE_ARTIST");
+
+                    if (isArtist && !string.IsNullOrEmpty(browseId))
+                    {
+                        if (!seenIds.Contains(browseId))
+                        {
+                            seenIds.Add(browseId);
+                            var titleRuns = renderer?["title"]?["runs"]?.AsArray();
+                            string name = titleRuns != null 
+                                ? string.Join("", titleRuns.Select(r => r?["text"]?.ToString())) 
+                                : renderer?["title"]?["runs"]?[0]?["text"]?.ToString() ?? "Interpret";
+
+                            var thumbs = renderer?["thumbnailRenderer"]?["musicThumbnailRenderer"]?["thumbnail"]?["thumbnails"]?.AsArray();
+                            string? thumb = thumbs?.LastOrDefault()?["url"]?.ToString() ?? thumbs?.FirstOrDefault()?["url"]?.ToString();
+
+                            int? songCount = null;
+                            var subtitleRuns = renderer?["subtitle"]?["runs"]?.AsArray();
+                            if (subtitleRuns != null)
+                            {
+                                foreach (var run in subtitleRuns)
+                                {
+                                    var text = run?["text"]?.ToString()?.Trim();
+                                    if (!string.IsNullOrEmpty(text))
+                                    {
+                                        var numStr = new string(text.TakeWhile(char.IsDigit).ToArray());
+                                        if (int.TryParse(numStr, out int count) && count > 0)
+                                        {
+                                            songCount = count;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+
+                            results.Add(new ArtistModel
+                            {
+                                Id = browseId,
+                                Name = name,
+                                SongCount = songCount ?? 0,
+                                ThumbnailUrl = thumb
+                            });
+                        }
+                    }
+                    return;
+                }
+                else if (obj.ContainsKey("musicResponsiveListItemRenderer"))
+                {
+                    var renderer = obj["musicResponsiveListItemRenderer"];
+                    var browseEndpoint = renderer?["navigationEndpoint"]?["browseEndpoint"]
+                                      ?? renderer?["flexColumns"]?[0]?["musicResponsiveListItemFlexColumnRenderer"]?["text"]?["runs"]?[0]?["navigationEndpoint"]?["browseEndpoint"];
+                    var browseId = browseEndpoint?["browseId"]?.ToString();
+                    var pageType = browseEndpoint?["browseEndpointContextSupportedConfigs"]?["browseEndpointContextMusicConfig"]?["pageType"]?.ToString();
+
+                    bool isArtist = !string.IsNullOrEmpty(browseId) &&
+                        (browseId.StartsWith("UC") || pageType == "MUSIC_PAGE_TYPE_ARTIST");
+
+                    if (isArtist && !string.IsNullOrEmpty(browseId))
+                    {
+                        if (!seenIds.Contains(browseId))
+                        {
+                            seenIds.Add(browseId);
+                            var titleRuns = renderer?["flexColumns"]?[0]?["musicResponsiveListItemFlexColumnRenderer"]?["text"]?["runs"]?.AsArray();
+                            string name = titleRuns != null 
+                                ? string.Join("", titleRuns.Select(r => r?["text"]?.ToString())) 
+                                : renderer?["flexColumns"]?[0]?["musicResponsiveListItemFlexColumnRenderer"]?["text"]?["runs"]?[0]?["text"]?.ToString() ?? "Interpret";
+
+                            var thumbs = renderer?["thumbnail"]?["musicThumbnailRenderer"]?["thumbnail"]?["thumbnails"]?.AsArray();
+                            string? thumb = thumbs?.LastOrDefault()?["url"]?.ToString() ?? thumbs?.FirstOrDefault()?["url"]?.ToString();
+
+                            results.Add(new ArtistModel
+                            {
+                                Id = browseId,
+                                Name = name,
+                                ThumbnailUrl = thumb
+                            });
+                        }
+                    }
+                    return;
+                }
+
+                foreach (var prop in obj)
+                {
+                    ExtractArtistsFromNode(prop.Value, results, seenIds);
+                }
+            }
+            else if (node is System.Text.Json.Nodes.JsonArray arr)
+            {
+                foreach (var item in arr)
+                {
+                    ExtractArtistsFromNode(item, results, seenIds);
                 }
             }
         }

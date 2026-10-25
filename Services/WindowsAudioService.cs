@@ -33,6 +33,9 @@ public class WindowsAudioService : IAudioService, IDisposable
     private bool _disposed;
     private float _volume = 0.5f;
 
+    // Globální útlum hlasitosti o 30 % napříč celou aplikací (faktor 0.70) pro příjemnější a vyrovnanou poslechovou hladinu
+    private const float MasterVolumeFactor = 0.70f;
+
     public event Action<TimeSpan, TimeSpan>? PositionChanged;
     public event Action? MediaEnded;
     public event Action<bool>? PlaybackStateChanged;
@@ -52,7 +55,7 @@ public class WindowsAudioService : IAudioService, IDisposable
         _player = new MediaPlayer
         {
             AudioCategory = MediaPlayerAudioCategory.Media,
-            Volume = _volume
+            Volume = _volume * MasterVolumeFactor
         };
 
         _player.PlaybackSession.PositionChanged += OnPositionChanged;
@@ -104,7 +107,7 @@ public class WindowsAudioService : IAudioService, IDisposable
         set
         {
             _volume = Math.Clamp(value, 0f, 1f);
-            _player.Volume = _volume;
+            _player.Volume = _volume * MasterVolumeFactor;
         }
     }
 

@@ -56,6 +56,23 @@ public partial class App : Application
         MainWindow.Activate();
     }
 
+    public static void BringToForeground()
+    {
+        if (MainWindow == null) return;
+
+        MainWindow.DispatcherQueue?.TryEnqueue(() =>
+        {
+            try
+            {
+                MainWindow.BringToForeground();
+            }
+            catch (Exception ex)
+            {
+                CrashLoggerService.LogCrash(ex, "App.BringToForeground");
+            }
+        });
+    }
+
     public static void ExitApplication()
     {
         if (IsExiting) return;
