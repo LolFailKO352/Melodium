@@ -3,6 +3,24 @@
 All notable changes to **Melodium** are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
+## [2.0.1] – 2026-12-08
+
+### 📱 Phone Remote Control (YouTube Lounge) Fixes
+- **Instant Track Switching from Phone**:
+  - Fixed a cross-thread crash (`0x8001010E / RPC_E_WRONG_THREAD`) in `HandleLoungeRemoteCommandAsync` that previously prevented immediate track changes from the mobile YouTube Music app until the current track ended.
+  - Switching tracks from your phone now starts immediately without waiting for network metadata lookup; track title/artist and queue entries enrich seamlessly in the background without resetting playback position.
+  - Added full `updatePlaylist` handling and synced `listId`, `currentIndex`, and live track duration back to the phone in `nowPlaying`.
+
+### ⚡ Performance & Responsiveness Overhaul
+- **Non-Blocking App Startup**:
+  - Home recommendations and Library now load immediately from saved session cookies instead of waiting for background WebView2 cookie validation/refresh (eliminating up to ~50s startup delays).
+- **Faster Track Transitions & Shared Prefetch**:
+  - In-flight download sharing (`WindowsAudioService`) joins an already-running next-track prefetch instead of cancelling and restarting from 0%.
+  - Deduplicated concurrent stream URL resolution (`MelodiumService`), warmed up the stream resolver on startup, expanded prefetch to the next 2 tracks (`350 ms` delay), and moved MP4-to-AAC demuxing off the UI context.
+- **Smoother WinUI 3 Rendering**:
+  - Throttled playback position UI updates to 240 ms with integer-second string caching, avoided redundant `PropertyChanged` updates across queue items, and moved diagnostic log writes off the UI thread.
+
+---
 ## [2.0.0] – 2026-12-08
 
 ### 📺 Google Cast, Xbox, Smart TV & Phone Remote Control

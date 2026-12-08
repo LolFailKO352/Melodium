@@ -248,7 +248,7 @@ public partial class MainViewModel : ObservableObject
     // --- Aktualizace aplikace ---
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(AppVersionDisplay))]
-    public partial string CurrentAppVersion { get; set; } = "2.0.0";
+    public partial string CurrentAppVersion { get; set; } = "2.0.1";
 
     public string AppVersionDisplay => $"Version {CurrentAppVersion} (Windows App SDK)";
 
