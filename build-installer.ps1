@@ -1,4 +1,4 @@
-# build-installer.ps1
+﻿# build-installer.ps1
 # Skript pro automatické sestavení samostatného .msi instalátoru pro Melodium
 param(
     [string]$Configuration = "Release",
@@ -25,10 +25,10 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
             while ($parts.Length -lt 4) { $parts += "0" }
             $Version = ($parts[0..3] -join '.')
         } else {
-            $Version = "1.8.0.0"
+            $Version = "2.0.0.0"
         }
     } catch {
-        $Version = "1.8.0.0"
+        $Version = "2.0.0.0"
     }
 }
 

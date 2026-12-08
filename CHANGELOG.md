@@ -3,16 +3,54 @@
 All notable changes to **Melodium** are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
-## [2.0.0] – 2026-10-27
+## [2.0.0] – 2026-12-08
+
+### 📺 Google Cast, Xbox, Smart TV & Phone Remote Control
+- **Google Cast Sender (Chromecast, Android TV, Google TV & Nest / Home Speakers)**:
+  - Implemented a pure .NET 10 Google CastV2 client (`mDNS _googlecast._tcp.local` discovery + TLS port 8009 Protobuf framing) with automatic transport mode selection and manual IP fallback.
+  - **TV / Chromecast (YouTube MDX)**: Automatically launches YouTube Music / YouTube on Cast TVs and syncs full playback queues, play/pause, seek, next/previous, and volume.
+  - **Google Nest / Home Smart Speakers (Audio Cast)**: Streams audio through an embedded local LAN HTTP/1.1 media server (`LocalCastMediaServer`) with full `HTTP 206 Partial Content` byte-range support and track metadata/artwork.
+- **Xbox, PlayStation, Smart TV & DLNA Support**:
+  - **DLNA / UPnP MediaRenderer (`AVTransport:1` + `RenderingControl:1`)**: Automatically discovers Xbox One / Xbox Series X|S, Smart TVs, AV receivers, and DLNA background audio apps (*AirReceiver*, *DLNA Receiver*, *Kodi*) via SSDP and streams audio directly with DIDL-Lite metadata, seek, volume, and automatic next-track progression.
+  - **DIAL YouTube Discovery**: Automatically discovers and launches YouTube on Xbox, PlayStation, and Smart TVs over the local network via SSDP `dial:1`.
+  - **12-Digit TV Code Pairing**: Directly link Melodium to Xbox or any Smart TV via *YouTube → Settings → Link with TV code* and save paired targets persistently (`SavedLoungeTargetsV1`) for one-click reconnection.
+- **Control Melodium from Phone (YouTube Lounge Receiver)**:
+  - Runs dual concurrent YouTube Lounge sessions for **YouTube Music (`theme=m`)** and **YouTube (`theme=cl`)** using official `app=lb-v4`, `device_id`, `qr=1`, and `TVHTML5` `deviceInfo` metadata.
+  - Supports both **12-digit TV code pairing** (with a dedicated YouTube Music / YouTube selector in the Cast flyout and Settings) and automatic local Wi-Fi **SSDP / DIAL** discovery (`register_pairing_code`).
+  - Full real-time remote control of playback, queue (`setPlaylist`, `addVideo`, `removeVideo`, `clearPlaylist`), seek, and volume directly from your phone.
+
+### 📊 Google Recap, Watchtime Telemetry & Cross-Device Continuity
+- **Official YouTube Music Watchtime & History Telemetry**:
+  - Reports playback and watchtime pings (`videostatsPlaybackUrl` & `videostatsWatchtimeUrl` via `/youtubei/v1/player`) to your Google account so tracks played in Melodium count toward your official **YouTube Music Recap**, listening history, and personalized recommendations.
+  - Includes a toggle in Settings to enable or disable Google telemetry at any time.
+- **Built-in Melodium Recap Dashboard**:
+  - Local listening statistics tracker (`RecapStatsService`) displaying total listening minutes, top artists, and top tracks filterable by **Week**, **Month**, **Year**, and **All-Time**.
+- **Bidirectional Cross-Device Continuity**:
+  - Periodically checks recent account playback from other devices (when idle) to offer one-click resume, while syncing Melodium's playback back to YouTube Music history so you can continue listening on your phone.
+
+### 🎧 Native Windows Media Integration (SMTC & Bluetooth Headphones)
+- **Windows System Media Transport Controls (SMTC)**:
+  - Full integration with the Windows 11 Notification Center media card and Lock Screen playback widget, including high-resolution album cover artwork (`InMemoryRandomAccessStream`), live timeline progress, and interactive seeking.
+  - Native support for hardware keyboard media keys, Bluetooth headphone controls (Play, Pause, Next, Previous), shuffle, and repeat toggles.
+
+### 🔐 Persistent Google Login
+- **Automatic Session Survival & Silent Cookie Refresh**:
+  - Dedicated `WebViewAuthService` with a persistent WebView2 profile silently refreshes Google/YouTube Music session cookies in the background so your login stays active across full app restarts and minimize-to-tray sessions without needing to re-sign in.
+  - Fixed multi-header `Set-Cookie` parsing and UI-thread WebView2 initialization stability.
+
+### 👤 Artist, Album, Playlist & User Profile Pages
+- **Complete Artist Pages**: Fixed loading of artist details, top songs, albums, singles, subscriber counts, and Play/Shuffle All actions.
+- **Album & Playlist Detail Views**: Restored reliable loading for standard playlists, YouTube `RD...` mixes, and modern Innertube continuation responses.
+- **User Profile Page**: Added a dedicated user profile view displaying Google account details, channel info, Recap overview, and quick library navigation.
 
 ### 🔄 Home Screen Refresh & Navigation Polish
-- **Dedicated Arrow-Only Carousel Navigation**:
-  - Completely removed mouse wheel scrolling from horizontal music sections (such as *Poslechnout znovu*). Carousel cards can now be navigated strictly via the `<` and `>` arrow buttons in the header.
-  - Rolling the mouse wheel over horizontal sections now smoothly and reliably scrolls the entire home page vertically without hitching or accidental horizontal displacement.
+- **Dedicated Arrow-Only Carousel Navigation (`HorizontalCarousel`)**:
+  - Replaced nested horizontal `ScrollViewer` rows with a custom `HorizontalCarousel` control that completely eliminates mouse-wheel hijacking. Rolling the mouse wheel over song rows smoothly scrolls the entire Home page vertically, while horizontal browsing uses the `<` and `>` Fluent arrow buttons.
 - **Home Screen Reload Experience**:
-  - Added an elegant circular reload button (`&#xE72C;`) integrated directly into the Quick Mood Filter bar, styled with Windows 11 Fluent hover glow and a smooth 360° rotation animation on click.
-  - Added a global reload button in the top TitleBar next to the Back button.
-  - Added support for the standard **F5** keyboard shortcut and clicking the active "Domů" tile in the navigation rail to instantly refresh recommendations and mood filters.
+  - Added an elegant circular reload button (`&#xE72C;`) integrated directly into the Quick Mood Filter bar with Fluent hover glow and a smooth 360° rotation animation on click, plus a global TitleBar reload button, **F5** shortcut, and active Home tile click-to-refresh.
+
+### 🛠️ Version & Installer Maintenance
+- Synchronized application version to **2.0.0** (`2.0.0.0`) across `Melodium.csproj`, `app.manifest`, WiX MSI installer (`Package.wxs`), `build-installer.ps1`, `UpdateService`, and UI metadata.
 
 ---
 
