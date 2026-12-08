@@ -34,6 +34,9 @@ public partial class MainViewModel : ObservableObject
     private System.Threading.CancellationTokenSource? _updateDownloadCts;
     private System.Threading.CancellationTokenSource? _downloadCts;
     private System.Threading.CancellationTokenSource? _prefetchCts;
+    private System.Threading.CancellationTokenSource? _loungeEnrichCts;
+    private int _lastPositionTextSec = -1;
+    private int _lastDurationTextSec = -1;
     private readonly List<SongModel> _originalQueue = new();
 
     [ObservableProperty]
@@ -618,11 +621,11 @@ public partial class MainViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(IsCurrentSongNull))]
     public partial SongModel? CurrentSong { get; set; }
 
-    partial void OnCurrentSongChanged(SongModel? value)
+    partial void OnCurrentSongChanged(SongModel? oldValue, SongModel? newValue)
     {
-        if (value != null)
+        if (newValue != null)
         {
-            _audioService.UpdateMediaMetadata(value.Title, value.Artist, value.ThumbnailUrl, canPrevious: true, canNext: true);
+            _audioService.UpdateMediaMetadata(newValue.Title, newValue.Artist, newValue.ThumbnailUrl, canPrevious: true, canNext: true);
         }
         else
         {
@@ -636,12 +639,23 @@ public partial class MainViewModel : ObservableObject
             return;
         }
 
+        // Pokud šlo jen o doplnění metadat (názvu/interpreta) u té samé právě hrané skladby, neresetovat čas ani pozici
+        bool sameTrackMetadataRefresh = oldValue != null && newValue != null &&
+            string.Equals(oldValue.VideoId, newValue.VideoId, StringComparison.Ordinal);
+        if (sameTrackMetadataRefresh)
+        {
+            double curDur = DurationSeconds > 0 ? DurationSeconds : DiscordRpcService.ParseDurationToSeconds(newValue?.Duration);
+            _discordRpcService?.UpdatePlaybackState(newValue, IsPlaying, PositionSeconds, curDur);
+            UpdateQueuePlayingStates();
+            return;
+        }
+
         _lastReportedDurationSeconds = 0;
         PositionSeconds = 0;
         DurationSeconds = 0;
-        double dur = DiscordRpcService.ParseDurationToSeconds(value?.Duration);
-        _discordRpcService?.UpdatePlaybackState(value, IsPlaying, 0, dur);
-        _loungeReceiver?.UpdateLocalState(value, IsPlaying, 0, dur, (int)(Volume * 100), pushImmediately: true);
+        double dur = DiscordRpcService.ParseDurationToSeconds(newValue?.Duration);
+        _discordRpcService?.UpdatePlaybackState(newValue, IsPlaying, 0, dur);
+        _loungeReceiver?.UpdateLocalState(newValue, IsPlaying, 0, dur, (int)(Volume * 100), pushImmediately: true, currentIndex: CurrentQueueIndex);
         UpdateQueuePlayingStates();
     }
 
@@ -674,11 +688,14 @@ public partial class MainViewModel : ObservableObject
     public void UpdateQueuePlayingStates()
     {
         if (PlaybackQueue == null) return;
+        string? curId = CurrentSong?.VideoId;
+        bool playing = IsPlaying;
         foreach (var song in PlaybackQueue)
         {
-            bool isCurrent = CurrentSong != null && song.VideoId == CurrentSong.VideoId;
-            song.IsCurrent = isCurrent;
-            song.IsCurrentlyPlaying = isCurrent && IsPlaying;
+            bool isCurrent = curId != null && song.VideoId == curId;
+            bool isCurrPlaying = isCurrent && playing;
+            if (song.IsCurrent != isCurrent) song.IsCurrent = isCurrent;
+            if (song.IsCurrentlyPlaying != isCurrPlaying) song.IsCurrentlyPlaying = isCurrPlaying;
         }
     }
 
@@ -1239,25 +1256,47 @@ public partial class MainViewModel : ObservableObject
         _telemetryService.OnPositionTick(position.TotalSeconds, duration.TotalSeconds, IsPlaying);
         _recapStatsService.OnPlaybackTick(IsPlaying);
 
-        MainThread.BeginInvokeOnMainThread(() =>
+        void ApplyUiUpdate()
         {
             PositionSeconds = position.TotalSeconds;
             DurationSeconds = duration.TotalSeconds;
-            PositionText = position.ToString(@"m\:ss");
-            DurationText = duration.TotalSeconds > 0 ? duration.ToString(@"m\:ss") : "0:00";
+
+            int posSec = (int)position.TotalSeconds;
+            if (posSec != _lastPositionTextSec)
+            {
+                _lastPositionTextSec = posSec;
+                PositionText = position.ToString(@"m\:ss");
+            }
+
+            int durSec = duration.TotalSeconds > 0 ? (int)duration.TotalSeconds : 0;
+            if (durSec != _lastDurationTextSec)
+            {
+                _lastDurationTextSec = durSec;
+                DurationText = durSec > 0 ? duration.ToString(@"m\:ss") : "0:00";
+            }
 
             if (IsKaraokeMode && IsSyncedLyrics && LyricsLines.Count > 0)
             {
                 UpdateActiveLyricLine(position);
             }
 
-            // Synchronizovat s Discord RPC, jakmile audio přehrávač zjistí délku skladby
+            // Synchronizovat s Discord RPC i YouTube Lounge telefonem, jakmile přehrávač zjistí přesnou délku skladby
             if (duration.TotalSeconds > 0 && Math.Abs(_lastReportedDurationSeconds - duration.TotalSeconds) > 1.0)
             {
                 _lastReportedDurationSeconds = duration.TotalSeconds;
                 _discordRpcService?.UpdatePlaybackState(CurrentSong, IsPlaying, position.TotalSeconds, duration.TotalSeconds);
+                _loungeReceiver?.UpdateLocalState(CurrentSong, IsPlaying, position.TotalSeconds, duration.TotalSeconds, (int)(Volume * 100), pushImmediately: true, currentIndex: CurrentQueueIndex);
             }
-        });
+        }
+
+        if (MainThread.IsMainThread)
+        {
+            ApplyUiUpdate();
+        }
+        else
+        {
+            MainThread.BeginInvokeOnMainThread(ApplyUiUpdate);
+        }
     }
 
     private void UpdateActiveLyricLine(TimeSpan position)
@@ -2406,29 +2445,39 @@ public partial class MainViewModel : ObservableObject
         _prefetchCts = new System.Threading.CancellationTokenSource();
         var ct = _prefetchCts.Token;
 
-        int nextIndex = CurrentQueueIndex + 1;
-        if (nextIndex < 0 || nextIndex >= PlaybackQueue.Count) return;
-
-        var nextSong = PlaybackQueue[nextIndex];
-        if (string.IsNullOrWhiteSpace(nextSong.VideoId)) return;
-
-        if (_audioService.TryGetCachedAudio(nextSong.VideoId, out _))
-            return;
+        var candidates = new List<SongModel>();
+        for (int offset = 1; offset <= 2; offset++)
+        {
+            int idx = CurrentQueueIndex + offset;
+            if (idx >= 0 && idx < PlaybackQueue.Count)
+            {
+                var s = PlaybackQueue[idx];
+                if (!string.IsNullOrWhiteSpace(s.VideoId) && !_audioService.TryGetCachedAudio(s.VideoId, out _))
+                {
+                    candidates.Add(s);
+                }
+            }
+        }
+        if (candidates.Count == 0) return;
 
         _ = Task.Run(async () =>
         {
             try
             {
-                await Task.Delay(1500, ct);
-                if (ct.IsCancellationRequested) return;
+                await Task.Delay(350, ct);
+                for (int i = 0; i < candidates.Count; i++)
+                {
+                    if (ct.IsCancellationRequested) return;
+                    var target = candidates[i];
+                    var nextUrl = await _ytService.GetAudioStreamUrlAsync(target.VideoId, $"{target.Title} {target.Artist}");
+                    if (string.IsNullOrEmpty(nextUrl) || ct.IsCancellationRequested) continue;
 
-                VmLog($"[Prefetch] Získávám URL pro {nextSong.Title} ({nextSong.VideoId})");
-                var nextUrl = await _ytService.GetAudioStreamUrlAsync(nextSong.VideoId, $"{nextSong.Title} {nextSong.Artist}");
-                if (string.IsNullOrEmpty(nextUrl) || ct.IsCancellationRequested) return;
-
-                VmLog($"[Prefetch] Stahuji a ukládám do mezipaměti: {nextSong.Title}");
-                await _audioService.PrefetchSongAsync(nextSong.VideoId, nextUrl, ct);
-                VmLog($"[Prefetch] Skladba {nextSong.Title} je připravena v mezipaměti.");
+                    // První následující skladbu stáhneme do diskové cache (0 ms přepnutí); u druhé stačí přednačíst URL
+                    if (i == 0)
+                    {
+                        await _audioService.PrefetchSongAsync(target.VideoId, nextUrl, ct);
+                    }
+                }
             }
             catch (OperationCanceledException) { }
             catch (Exception ex)
@@ -2440,9 +2489,31 @@ public partial class MainViewModel : ObservableObject
 
     private async Task PlayQueueCurrentSongAsync(double seekToSeconds = 0)
     {
+        // KRITICKÉ: Všechny aktualizace ObservableProperty / ObservableCollection musí běžet na UI vlákně (prevence 0x8001010E z telefonu)
+        if (!MainThread.IsMainThread)
+        {
+            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            MainThread.BeginInvokeOnMainThread(async () =>
+            {
+                try
+                {
+                    await PlayQueueCurrentSongAsync(seekToSeconds);
+                    tcs.TrySetResult(true);
+                }
+                catch (Exception ex)
+                {
+                    tcs.TrySetException(ex);
+                }
+            });
+            await tcs.Task;
+            return;
+        }
+
         if (CurrentQueueIndex < 0 || CurrentQueueIndex >= PlaybackQueue.Count) return;
 
         _isRestoredSessionPending = false;
+        _lastPositionTextSec = -1;
+        _lastDurationTextSec = -1;
 
         // Stop current playback
         _audioService.Stop();
@@ -2550,6 +2621,7 @@ public partial class MainViewModel : ObservableObject
                 _lastMelodiumReportedVideoId = song.VideoId;
                 _telemetryService.StartTrackSession(song, seekToSeconds, DurationSeconds);
                 _recapStatsService.StartTrack(song);
+                _loungeReceiver.UpdateLocalState(song, true, seekToSeconds, DurationSeconds, (int)(Volume * 100), pushImmediately: true, currentIndex: CurrentQueueIndex);
 
                 if (seekToSeconds > 0)
                 {
@@ -2591,6 +2663,7 @@ public partial class MainViewModel : ObservableObject
                 _lastMelodiumReportedVideoId = song.VideoId;
                 _telemetryService.StartTrackSession(song, seekToSeconds, DurationSeconds);
                 _recapStatsService.StartTrack(song);
+                _loungeReceiver.UpdateLocalState(song, true, seekToSeconds, DurationSeconds, (int)(Volume * 100), pushImmediately: true, currentIndex: CurrentQueueIndex);
 
                 if (seekToSeconds > 0)
                 {
@@ -2635,14 +2708,17 @@ public partial class MainViewModel : ObservableObject
 
     private static void VmLog(string message)
     {
-        try
+        var msg = $"[{DateTime.Now:HH:mm:ss.fff}] [ViewModel] {message}\n";
+        System.Diagnostics.Debug.WriteLine(msg);
+        _ = Task.Run(() =>
         {
-            var msg = $"[{DateTime.Now:HH:mm:ss.fff}] [ViewModel] {message}\n";
-            var logPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "ytm_naudio_log.txt");
-            System.IO.File.AppendAllText(logPath, msg);
-            System.Diagnostics.Debug.WriteLine(msg);
-        }
-        catch { }
+            try
+            {
+                var logPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "ytm_naudio_log.txt");
+                System.IO.File.AppendAllText(logPath, msg);
+            }
+            catch { }
+        });
     }
 
     public void SeekTo(TimeSpan position)
@@ -2969,6 +3045,7 @@ public partial class MainViewModel : ObservableObject
             switch (cmd.Type)
             {
                 case LoungeCommandType.SetPlaylist:
+                case LoungeCommandType.UpdatePlaylist:
                     {
                         var ids = cmd.VideoIds.Count > 0
                             ? cmd.VideoIds
@@ -2979,32 +3056,49 @@ public partial class MainViewModel : ObservableObject
                             ? cmd.VideoId
                             : ids[Math.Clamp(cmd.CurrentIndex, 0, ids.Count - 1)];
 
-                        var primarySong = await _ytService.GetSongMetadataAsync(targetId);
+                        _loungeEnrichCts?.Cancel();
+                        _loungeEnrichCts = new System.Threading.CancellationTokenSource();
+                        var enrichCt = _loungeEnrichCts.Token;
 
+                        bool shouldSwitchTrack = cmd.Type == LoungeCommandType.SetPlaylist;
+
+                        // VŠE (úprava fronty i spuštění přehrávání) spustíme OKAMŽITĚ na UI vlákně bez čekání na síťová metadata
                         var queueSongs = new List<SongModel>();
-                        foreach (var id in ids.Take(40))
-                        {
-                            if (id == targetId)
-                            {
-                                queueSongs.Add(primarySong);
-                            }
-                            else
-                            {
-                                queueSongs.Add(new SongModel
-                                {
-                                    VideoId = id,
-                                    Title = $"Skladba ({id})",
-                                    Artist = "YouTube Music",
-                                    ThumbnailUrl = $"https://i.ytimg.com/vi/{id}/hqdefault.jpg"
-                                });
-                            }
-                        }
-
-                        int startIdx = queueSongs.FindIndex(s => s.VideoId == targetId);
-                        if (startIdx < 0) startIdx = 0;
+                        SongModel? targetSongRef = null;
+                        int startIdx = 0;
 
                         await MainThread.InvokeOnMainThreadAsync(() =>
                         {
+                            var existingById = PlaybackQueue
+                                .Where(s => !string.IsNullOrWhiteSpace(s.VideoId))
+                                .GroupBy(s => s.VideoId)
+                                .ToDictionary(g => g.Key, g => g.First());
+
+                            foreach (var id in ids.Take(40))
+                            {
+                                if (existingById.TryGetValue(id, out var known))
+                                {
+                                    queueSongs.Add(known);
+                                }
+                                else
+                                {
+                                    queueSongs.Add(new SongModel
+                                    {
+                                        VideoId = id,
+                                        Title = "Načítám skladbu...",
+                                        Artist = "YouTube Music",
+                                        ThumbnailUrl = $"https://i.ytimg.com/vi/{id}/hqdefault.jpg"
+                                    });
+                                }
+                            }
+
+                            startIdx = queueSongs.FindIndex(s => s.VideoId == targetId);
+                            if (startIdx < 0) startIdx = 0;
+                            targetSongRef = queueSongs[startIdx];
+
+                            bool isSameActiveSong = CurrentSong != null &&
+                                string.Equals(CurrentSong.VideoId, targetId, StringComparison.Ordinal);
+
                             PlaybackQueue.Clear();
                             _originalQueue.Clear();
                             foreach (var s in queueSongs)
@@ -3014,31 +3108,81 @@ public partial class MainViewModel : ObservableObject
                             }
                             CurrentQueueIndex = startIdx;
                             IsShuffle = false;
-                            StatusMessage = $"📱 Spuštěno z telefonu: {primarySong.Title}";
+
+                            if (shouldSwitchTrack || !isSameActiveSong)
+                            {
+                                StatusMessage = $"📱 Přepínám z telefonu: {targetSongRef.Title}";
+                                _ = PlayQueueCurrentSongAsync(seekToSeconds: cmd.SeekSeconds);
+                            }
+                            else
+                            {
+                                _loungeReceiver.UpdateLocalState(CurrentSong, IsPlaying, PositionSeconds, DurationSeconds, (int)(Volume * 100), pushImmediately: true, listId: cmd.PlaylistId, currentIndex: startIdx);
+                            }
                         });
 
-                        await PlayQueueCurrentSongAsync(seekToSeconds: cmd.SeekSeconds);
-
-                        // Na pozadí doplnit reálné názvy pro ostatní skladby z fronty odeslané z telefonu
+                        // Paralelně na pozadí doplnit reálný název a interpreta cílové skladby i ostatních položek ve frontě
                         _ = Task.Run(async () =>
                         {
-                            foreach (var qSong in queueSongs.Where(s => s.VideoId != targetId).Take(12))
+                            // 1. Nejprve bleskově aktualizovat hlavní přehrávanou skladbu
+                            if (targetSongRef != null && (targetSongRef.Title == "Načítám skladbu..." || targetSongRef.Title.StartsWith("Skladba (", StringComparison.Ordinal)))
                             {
                                 try
                                 {
-                                    var meta = await _ytService.GetSongMetadataAsync(qSong.VideoId);
-                                    MainThread.BeginInvokeOnMainThread(() =>
+                                    var primaryMeta = await _ytService.GetSongMetadataAsync(targetId);
+                                    if (!enrichCt.IsCancellationRequested)
                                     {
-                                        int idx = PlaybackQueue.IndexOf(qSong);
-                                        if (idx >= 0)
+                                        MainThread.BeginInvokeOnMainThread(() =>
                                         {
-                                            PlaybackQueue[idx] = meta;
-                                        }
-                                    });
+                                            targetSongRef.Title = primaryMeta.Title;
+                                            targetSongRef.Artist = primaryMeta.Artist;
+                                            targetSongRef.Duration = primaryMeta.Duration;
+                                            if (!string.IsNullOrWhiteSpace(primaryMeta.ThumbnailUrl))
+                                                targetSongRef.ThumbnailUrl = primaryMeta.ThumbnailUrl;
+
+                                            if (CurrentSong != null && CurrentSong.VideoId == targetId)
+                                            {
+                                                CurrentSong = primaryMeta;
+                                                int idx = PlaybackQueue.IndexOf(targetSongRef);
+                                                if (idx >= 0) PlaybackQueue[idx] = primaryMeta;
+                                                _audioService.UpdateMediaMetadata(primaryMeta.Title, primaryMeta.Artist, primaryMeta.ThumbnailUrl, canPrevious: true, canNext: true);
+                                                StatusMessage = $"▶ {primaryMeta.Title}";
+                                            }
+                                        });
+                                    }
                                 }
                                 catch { }
                             }
-                        });
+
+                            // 2. Paralelně doplnit názvy pro následujících 12 skladeb ve frontě (max 4 souběžně)
+                            using var sem = new System.Threading.SemaphoreSlim(4, 4);
+                            var enrichTasks = queueSongs
+                                .Where(s => s.VideoId != targetId && (s.Title == "Načítám skladbu..." || s.Title.StartsWith("Skladba (", StringComparison.Ordinal)))
+                                .Take(12)
+                                .Select(async qSong =>
+                                {
+                                    await sem.WaitAsync(enrichCt);
+                                    try
+                                    {
+                                        if (enrichCt.IsCancellationRequested) return;
+                                        var meta = await _ytService.GetSongMetadataAsync(qSong.VideoId);
+                                        if (enrichCt.IsCancellationRequested) return;
+                                        MainThread.BeginInvokeOnMainThread(() =>
+                                        {
+                                            int idx = PlaybackQueue.IndexOf(qSong);
+                                            if (idx >= 0)
+                                            {
+                                                PlaybackQueue[idx] = meta;
+                                            }
+                                        });
+                                    }
+                                    catch { }
+                                    finally
+                                    {
+                                        sem.Release();
+                                    }
+                                });
+                            try { await Task.WhenAll(enrichTasks); } catch { }
+                        }, enrichCt);
                     }
                     break;
 
@@ -3629,28 +3773,48 @@ public partial class MainViewModel : ObservableObject
                     StatusMessage = "Relace obnovena.";
                 });
 
-                // Ověřit živou relaci proti Google účtu; pokud cookies mezitím vypršely/rotovaly, tiše je obnovit z WebView2
-                var profile = await _ytService.GetAccountProfileFullAsync();
-                if (profile != null && !string.IsNullOrWhiteSpace(profile.Name))
-                {
-                    ApplyAccountProfileToUi(profile);
-                }
-                else
-                {
-                    VmLog("[Auth] Uložené cookies nevrátily profil – spouštím tichou obnovu přes WebView2...");
-                    await Task.Delay(400);
-                    bool refreshed = await TrySilentRefreshSessionAsync(force: true);
-                    if (refreshed)
-                    {
-                        var retryProfile = await _ytService.GetAccountProfileFullAsync();
-                        if (retryProfile != null) ApplyAccountProfileToUi(retryProfile);
-                    }
-                }
-
-                // Spustit domovskou stránku, knihovnu i synchronizaci relace paralelně s čerstvou relací
+                // OKAMŽITĚ načíst domovskou obrazovku, knihovnu i continuity bez blokování na WebView2 obnovu
                 _ = Task.Run(LoadHomeRecommendationsAsync);
                 _ = Task.Run(LoadLibraryAsync);
                 _ = Task.Run(CheckCrossDeviceResumeAsync);
+
+                // Zahřát YoutubeExplode resolver na pozadí (pokud obnovená skladba ještě není v cache)
+                if (CurrentSong != null && !string.IsNullOrWhiteSpace(CurrentSong.VideoId) && !_audioService.TryGetCachedAudio(CurrentSong.VideoId, out _))
+                {
+                    var warmId = CurrentSong.VideoId;
+                    var warmQuery = $"{CurrentSong.Title} {CurrentSong.Artist}";
+                    _ = Task.Run(async () =>
+                    {
+                        try { await _ytService.GetAudioStreamUrlAsync(warmId, warmQuery); } catch { }
+                    });
+                }
+
+                // Ověření živé relace a případnou tichou obnovu cookies provést neblokujícím způsobem na pozadí
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        var profile = await _ytService.GetAccountProfileFullAsync();
+                        if (profile != null && !string.IsNullOrWhiteSpace(profile.Name))
+                        {
+                            ApplyAccountProfileToUi(profile);
+                        }
+                        else
+                        {
+                            VmLog("[Auth] Uložené cookies nevrátily profil – spouštím tichou obnovu přes WebView2 na pozadí...");
+                            await Task.Delay(300);
+                            bool refreshed = await TrySilentRefreshSessionAsync(force: true);
+                            if (refreshed)
+                            {
+                                var retryProfile = await _ytService.GetAccountProfileFullAsync();
+                                if (retryProfile != null) ApplyAccountProfileToUi(retryProfile);
+                                _ = Task.Run(LoadHomeRecommendationsAsync);
+                                _ = Task.Run(LoadLibraryAsync);
+                            }
+                        }
+                    }
+                    catch { }
+                });
                 return;
             }
         }

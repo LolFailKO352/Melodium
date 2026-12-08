@@ -112,14 +112,14 @@ public class WebViewAuthService
                         try
                         {
                             webView.Source = new Uri("https://music.youtube.com/");
-                            using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(9));
+                            using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
                             using (timeoutCts.Token.Register(() => navTcs.TrySetResult(false)))
                             {
                                 await navTcs.Task;
                             }
 
                             // Krátká pauza, aby Google RotateCookies a ytcfg stihly doběhnout
-                            await Task.Delay(900);
+                            await Task.Delay(400);
 
                             try
                             {

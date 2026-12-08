@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
@@ -35,6 +36,8 @@ public class WindowsAudioService : IAudioService, IDisposable
     private CancellationTokenSource? _thumbnailCts;
     private InMemoryRandomAccessStream? _currentThumbnailStream;
     private DateTime _lastTimelineUpdateUtc = DateTime.MinValue;
+    private DateTime _lastUiPositionEmitUtc = DateTime.MinValue;
+    private readonly ConcurrentDictionary<string, Task<string?>> _inFlightDownloads = new(StringComparer.Ordinal);
     private string? _currentTempFile;
     private string? _currentPlayFile;
     private bool _disposed;
@@ -352,6 +355,11 @@ public class WindowsAudioService : IAudioService, IDisposable
         var dur = sender.NaturalDuration;
         UpdateSmtcTimeline(pos, dur);
 
+        var now = DateTime.UtcNow;
+        if ((now - _lastUiPositionEmitUtc).TotalMilliseconds < 240)
+            return;
+        _lastUiPositionEmitUtc = now;
+
         MainThread.BeginInvokeOnMainThread(() =>
         {
             PositionChanged?.Invoke(pos, dur);
@@ -360,6 +368,7 @@ public class WindowsAudioService : IAudioService, IDisposable
 
     private void OnPlaybackStateChanged(MediaPlaybackSession sender, object args)
     {
+        _lastUiPositionEmitUtc = DateTime.MinValue;
         try
         {
             _smtc.PlaybackStatus = sender.PlaybackState switch
@@ -412,14 +421,17 @@ public class WindowsAudioService : IAudioService, IDisposable
 
     private static void Log(string message)
     {
-        try
+        var msg = $"[{DateTime.Now:HH:mm:ss.fff}] [WindowsAudioService] {message}\n";
+        System.Diagnostics.Debug.WriteLine(msg);
+        _ = Task.Run(() =>
         {
-            var msg = $"[{DateTime.Now:HH:mm:ss.fff}] [WindowsAudioService] {message}\n";
-            var logPath = Path.Combine(Path.GetTempPath(), "ytm_audio_log.txt");
-            File.AppendAllText(logPath, msg);
-            System.Diagnostics.Debug.WriteLine(msg);
-        }
-        catch { }
+            try
+            {
+                var logPath = Path.Combine(Path.GetTempPath(), "ytm_audio_log.txt");
+                File.AppendAllText(logPath, msg);
+            }
+            catch { }
+        });
     }
 
     public bool TryGetCachedAudio(string videoId, out string filePath)
@@ -512,7 +524,35 @@ public class WindowsAudioService : IAudioService, IDisposable
 
         statusCallback?.Invoke("Stahování audio streamu...");
 
-        var playPath = await DownloadAndProcessAsync(videoId, streamUrl, cancellationToken, statusCallback);
+        string? playPath = null;
+
+        // 2. Pokud skladbu právě stahuje prefetch na pozadí, připojíme se k rozběhnutému stahování místo restartu od 0 %
+        if (!string.IsNullOrEmpty(videoId) && _inFlightDownloads.TryGetValue(videoId, out var existingTask))
+        {
+            try
+            {
+                playPath = await existingTask.WaitAsync(cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                playPath = null;
+            }
+
+            if (string.IsNullOrEmpty(playPath) && TryGetCachedAudio(videoId, out var finishedCache))
+            {
+                playPath = finishedCache;
+            }
+        }
+
+        if (string.IsNullOrEmpty(playPath))
+        {
+            playPath = await GetOrStartDownloadAsync(videoId, streamUrl, cancellationToken, statusCallback);
+        }
+
         if (string.IsNullOrEmpty(playPath))
         {
             Log("Download/Process returned null or empty path");
@@ -536,7 +576,7 @@ public class WindowsAudioService : IAudioService, IDisposable
         try
         {
             Log($"Prefetch: zahajuji stahování pro {videoId}");
-            await DownloadAndProcessAsync(videoId, streamUrl, cancellationToken, statusCallback: null);
+            await GetOrStartDownloadAsync(videoId, streamUrl, cancellationToken, statusCallback: null);
             Log($"Prefetch: dokončeno pro {videoId}");
         }
         catch (OperationCanceledException)
@@ -547,6 +587,30 @@ public class WindowsAudioService : IAudioService, IDisposable
         {
             Log($"Prefetch: chyba pro {videoId}: {ex.Message}");
         }
+    }
+
+    private Task<string?> GetOrStartDownloadAsync(string? videoId, string streamUrl, CancellationToken ct, Action<string>? statusCallback)
+    {
+        if (string.IsNullOrWhiteSpace(videoId))
+        {
+            return DownloadAndProcessAsync(videoId, streamUrl, ct, statusCallback);
+        }
+
+        var task = _inFlightDownloads.GetOrAdd(videoId, key =>
+            Task.Run(async () =>
+            {
+                try
+                {
+                    // Použít CancellationToken.None pro sdílené stahování do cache, aby se rozběhnutý prefetch dokončil pro čekající PlayFromUrlAsync
+                    return await DownloadAndProcessAsync(key, streamUrl, CancellationToken.None, statusCallback);
+                }
+                finally
+                {
+                    _inFlightDownloads.TryRemove(key, out _);
+                }
+            }));
+
+        return ct.CanBeCanceled ? task.WaitAsync(ct) : task;
     }
 
     private async Task<string?> DownloadAndProcessAsync(string? videoId, string url, CancellationToken ct, Action<string>? statusCallback)
@@ -651,12 +715,13 @@ public class WindowsAudioService : IAudioService, IDisposable
             statusCallback?.Invoke("Zpracovávám audio...");
             string processedPath = tempPath;
 
-            // Pokud jde o MP4/M4A, demuxujeme na surový ADTS AAC pro bezproblémové přehrávání ve Windows MF
+            // Pokud jde o MP4/M4A, demuxujeme na surový ADTS AAC na pozadí mimo UI vlákno
             if (ext == ".m4a")
             {
                 try
                 {
-                    processedPath = FragmentedMp4Demuxer.DemuxToAacFile(tempPath);
+                    string src = tempPath;
+                    processedPath = await Task.Run(() => FragmentedMp4Demuxer.DemuxToAacFile(src), ct);
                     demuxPath = processedPath;
                 }
                 catch (Exception demuxEx)
@@ -774,6 +839,7 @@ public class WindowsAudioService : IAudioService, IDisposable
 
     public void SeekTo(TimeSpan position)
     {
+        _lastUiPositionEmitUtc = DateTime.MinValue;
         var duration = _player.PlaybackSession.NaturalDuration;
         var maxSeconds = duration > TimeSpan.Zero ? duration.TotalSeconds : 10000;
         var clampedPosition = TimeSpan.FromSeconds(Math.Clamp(position.TotalSeconds, 0, maxSeconds));

@@ -55,6 +55,8 @@ public sealed class YouTubeLoungeReceiverService : IDisposable
     private double _lastPosition;
     private double _lastDuration;
     private int _lastVolumePercent = 50;
+    private string? _lastListId;
+    private int _lastCurrentIndex;
     private string _lastCpn = PlaybackTelemetryService.GenerateCpn();
 
     private LoungePairingTarget _selectedPairingTarget = LoungePairingTarget.YouTubeMusic;
@@ -182,22 +184,33 @@ public sealed class YouTubeLoungeReceiverService : IDisposable
         }
     }
 
-    public void UpdateLocalState(SongModel? song, bool isPlaying, double positionSeconds, double durationSeconds, int volumePercent, bool pushImmediately = false)
+    public void UpdateLocalState(
+        SongModel? song,
+        bool isPlaying,
+        double positionSeconds,
+        double durationSeconds,
+        int volumePercent,
+        bool pushImmediately = false,
+        string? listId = null,
+        int? currentIndex = null)
     {
         bool songChanged = _lastSong?.VideoId != song?.VideoId;
         bool stateChanged = _lastIsPlaying != isPlaying;
         bool volChanged = Math.Abs(_lastVolumePercent - volumePercent) >= 2;
+        bool durNewlyKnown = _lastDuration <= 0 && durationSeconds > 0;
 
         if (songChanged) _lastCpn = PlaybackTelemetryService.GenerateCpn();
 
         _lastSong = song;
         _lastIsPlaying = isPlaying;
         _lastPosition = positionSeconds;
-        _lastDuration = durationSeconds;
+        if (durationSeconds > 0 || songChanged) _lastDuration = durationSeconds;
         _lastVolumePercent = Math.Clamp(volumePercent, 0, 100);
+        if (listId != null) _lastListId = listId;
+        if (currentIndex.HasValue && currentIndex.Value >= 0) _lastCurrentIndex = currentIndex.Value;
 
         if (!IsRunning) return;
-        if (!(pushImmediately || songChanged || stateChanged || volChanged)) return;
+        if (!(pushImmediately || songChanged || stateChanged || volChanged || durNewlyKnown)) return;
 
         var target = _activeSession;
         if (target != null && target.IsBound && !string.IsNullOrWhiteSpace(target.ConnectedRemoteName))
@@ -1233,10 +1246,11 @@ public sealed class YouTubeLoungeReceiverService : IDisposable
                     break;
 
                 case "setPlaylist":
+                case "updatePlaylist":
                     {
                         var cmd = new LoungeRemoteCommand
                         {
-                            Type = LoungeCommandType.SetPlaylist,
+                            Type = cmdType == "updatePlaylist" ? LoungeCommandType.UpdatePlaylist : LoungeCommandType.SetPlaylist,
                             VideoId = data?["videoId"]?.ToString(),
                             PlaylistId = data?["listId"]?.ToString()
                         };
@@ -1255,7 +1269,16 @@ public sealed class YouTubeLoungeReceiverService : IDisposable
                             cmd.SeekSeconds = curTime;
                         }
 
-                        Log($"[LoungeReceiver][{ClientKey}] Příkaz setPlaylist: videoId={cmd.VideoId}, count={cmd.VideoIds.Count}, idx={cmd.CurrentIndex}");
+                        if (!string.IsNullOrWhiteSpace(cmd.PlaylistId))
+                        {
+                            _owner._lastListId = cmd.PlaylistId;
+                        }
+                        if (cmd.CurrentIndex >= 0)
+                        {
+                            _owner._lastCurrentIndex = cmd.CurrentIndex;
+                        }
+
+                        Log($"[LoungeReceiver][{ClientKey}] Příkaz {cmdType}: videoId={cmd.VideoId}, listId={cmd.PlaylistId}, count={cmd.VideoIds.Count}, idx={cmd.CurrentIndex}");
                         _owner.OnSessionCommand(this, cmd);
                     }
                     break;
@@ -1393,6 +1416,11 @@ public sealed class YouTubeLoungeReceiverService : IDisposable
                     fields["req3_seekableEndTime"] = durStr;
                     fields["req3_state"] = stateCode;
                     fields["req3_cpn"] = cpn;
+                    if (!string.IsNullOrWhiteSpace(_owner._lastListId))
+                    {
+                        fields["req3_listId"] = _owner._lastListId!;
+                    }
+                    fields["req3_currentIndex"] = Math.Max(0, _owner._lastCurrentIndex).ToString(CultureInfo.InvariantCulture);
                 }
 
                 string url = BuildBindUrl(BindRequestType.SendMessage);

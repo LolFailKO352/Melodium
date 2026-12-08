@@ -103,6 +103,7 @@ public class CastPlaybackState
 public enum LoungeCommandType
 {
     SetPlaylist,
+    UpdatePlaylist,
     Play,
     Pause,
     Stop,

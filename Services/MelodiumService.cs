@@ -44,6 +44,7 @@ namespace Melodium.Services
         private System.Net.Http.HttpClient _httpClient;
         private YoutubeClient _ytExplodeClient;
         private readonly ConcurrentDictionary<string, (string Url, DateTime ExpiresAt)> _streamUrlCache = new();
+        private readonly ConcurrentDictionary<string, Task<string?>> _inFlightStreamUrls = new(StringComparer.Ordinal);
         private string? _sapisid;
         private string _clientVersion = $"1.{DateTime.UtcNow:yyyyMMdd}.01.00";
 
@@ -1272,13 +1273,35 @@ namespace Melodium.Services
             return results.GroupBy(r => r.VideoId).Select(g => g.First()).Take(30).ToList();
         }
 
-        public async Task<string?> GetAudioStreamUrlAsync(string videoId, string? fallbackQuery = null)
+        public Task<string?> GetAudioStreamUrlAsync(string videoId, string? fallbackQuery = null)
         {
-            if (string.IsNullOrWhiteSpace(videoId)) return null;
+            if (string.IsNullOrWhiteSpace(videoId)) return Task.FromResult<string?>(null);
 
             if (_streamUrlCache.TryGetValue(videoId, out var cached) && cached.ExpiresAt > DateTime.UtcNow)
             {
-                LogAudioService($"Stream URL načtena z mezipaměti pro {videoId}");
+                return Task.FromResult<string?>(cached.Url);
+            }
+
+            // Deduplikace souběžných dotazů (prefetch + kliknutí uživatele nevolají YoutubeExplode 2×)
+            return _inFlightStreamUrls.GetOrAdd(videoId, _ => ResolveAudioStreamUrlInternalAsync(videoId, fallbackQuery));
+        }
+
+        private async Task<string?> ResolveAudioStreamUrlInternalAsync(string videoId, string? fallbackQuery)
+        {
+            try
+            {
+                return await FetchAudioStreamUrlCoreAsync(videoId, fallbackQuery);
+            }
+            finally
+            {
+                _inFlightStreamUrls.TryRemove(videoId, out _);
+            }
+        }
+
+        private async Task<string?> FetchAudioStreamUrlCoreAsync(string videoId, string? fallbackQuery)
+        {
+            if (_streamUrlCache.TryGetValue(videoId, out var cached) && cached.ExpiresAt > DateTime.UtcNow)
+            {
                 return cached.Url;
             }
 
@@ -1350,13 +1373,16 @@ namespace Melodium.Services
 
         private static void LogAudioService(string message)
         {
-            try
+            var msg = $"[{DateTime.Now:HH:mm:ss.fff}] [MelodiumService] {message}\n";
+            _ = Task.Run(() =>
             {
-                var msg = $"[{DateTime.Now:HH:mm:ss.fff}] [MelodiumService] {message}\n";
-                var logPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "ytm_naudio_log.txt");
-                System.IO.File.AppendAllText(logPath, msg);
-            }
-            catch { }
+                try
+                {
+                    var logPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "ytm_naudio_log.txt");
+                    System.IO.File.AppendAllText(logPath, msg);
+                }
+                catch { }
+            });
         }
 
         // --- Nové knihovní metody ---
