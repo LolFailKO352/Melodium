@@ -108,6 +108,7 @@ public sealed partial class MainWindow : Window
             }
 
             _updateTrayStateAction?.Invoke();
+            _ = ViewModel.OnWindowResumedAsync();
         }
         catch { }
     }
@@ -122,6 +123,7 @@ public sealed partial class MainWindow : Window
         {
             AppWindow.Show();
             Activate();
+            _ = ViewModel.OnWindowResumedAsync();
         }
         _updateTrayStateAction?.Invoke();
     }

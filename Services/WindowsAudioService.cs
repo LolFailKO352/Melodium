@@ -4,8 +4,11 @@ using System.Linq;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
+using Windows.Media;
 using Windows.Media.Core;
 using Windows.Media.Playback;
+using Windows.Storage;
+using Windows.Storage.Streams;
 
 namespace Melodium.Services;
 
@@ -28,6 +31,10 @@ public class WindowsAudioService : IAudioService, IDisposable
     };
 
     private readonly MediaPlayer _player;
+    private readonly SystemMediaTransportControls _smtc;
+    private CancellationTokenSource? _thumbnailCts;
+    private InMemoryRandomAccessStream? _currentThumbnailStream;
+    private DateTime _lastTimelineUpdateUtc = DateTime.MinValue;
     private string? _currentTempFile;
     private string? _currentPlayFile;
     private bool _disposed;
@@ -40,6 +47,15 @@ public class WindowsAudioService : IAudioService, IDisposable
     public event Action? MediaEnded;
     public event Action<bool>? PlaybackStateChanged;
     public event Action<string>? PlaybackError;
+
+    public event Action? MediaPlayRequested;
+    public event Action? MediaPauseRequested;
+    public event Action? MediaStopRequested;
+    public event Action? MediaNextRequested;
+    public event Action? MediaPreviousRequested;
+    public event Action<TimeSpan>? MediaSeekRequested;
+    public event Action<bool>? MediaShuffleRequested;
+    public event Action<int>? MediaRepeatRequested;
 
     static WindowsAudioService()
     {
@@ -58,22 +74,305 @@ public class WindowsAudioService : IAudioService, IDisposable
             Volume = _volume * MasterVolumeFactor
         };
 
+        // Převezmeme plnou ruční kontrolu nad Windows System Media Transport Controls (SMTC),
+        // aby fungovalo přepínání skladeb z notifikačního centra, zamykací obrazovky, klávesnice i Bluetooth sluchátek.
+        _player.CommandManager.IsEnabled = false;
+        _smtc = _player.SystemMediaTransportControls;
+        _smtc.IsEnabled = true;
+        _smtc.IsPlayEnabled = true;
+        _smtc.IsPauseEnabled = true;
+        _smtc.IsStopEnabled = true;
+        _smtc.IsNextEnabled = true;
+        _smtc.IsPreviousEnabled = true;
+        _smtc.IsFastForwardEnabled = false;
+        _smtc.IsRewindEnabled = false;
+        _smtc.PlaybackStatus = MediaPlaybackStatus.Closed;
+
+        _smtc.ButtonPressed += OnSmtcButtonPressed;
+        _smtc.PlaybackPositionChangeRequested += OnSmtcPositionChangeRequested;
+        _smtc.ShuffleEnabledChangeRequested += OnSmtcShuffleChangeRequested;
+        _smtc.AutoRepeatModeChangeRequested += OnSmtcRepeatChangeRequested;
+
         _player.PlaybackSession.PositionChanged += OnPositionChanged;
         _player.PlaybackSession.PlaybackStateChanged += OnPlaybackStateChanged;
         _player.MediaEnded += OnMediaEnded;
         _player.MediaFailed += OnMediaFailed;
     }
 
-    private void OnPositionChanged(MediaPlaybackSession sender, object args)
+    private void OnSmtcButtonPressed(SystemMediaTransportControls sender, SystemMediaTransportControlsButtonPressedEventArgs args)
     {
+        Log($"SMTC ButtonPressed: {args.Button}");
         MainThread.BeginInvokeOnMainThread(() =>
         {
-            PositionChanged?.Invoke(sender.Position, sender.NaturalDuration);
+            switch (args.Button)
+            {
+                case SystemMediaTransportControlsButton.Play:
+                    MediaPlayRequested?.Invoke();
+                    break;
+                case SystemMediaTransportControlsButton.Pause:
+                    MediaPauseRequested?.Invoke();
+                    break;
+                case SystemMediaTransportControlsButton.Stop:
+                    MediaStopRequested?.Invoke();
+                    break;
+                case SystemMediaTransportControlsButton.Next:
+                    MediaNextRequested?.Invoke();
+                    break;
+                case SystemMediaTransportControlsButton.Previous:
+                    MediaPreviousRequested?.Invoke();
+                    break;
+            }
+        });
+    }
+
+    private void OnSmtcPositionChangeRequested(SystemMediaTransportControls sender, PlaybackPositionChangeRequestedEventArgs args)
+    {
+        var requested = args.RequestedPlaybackPosition;
+        Log($"SMTC Seek requested: {requested}");
+        MainThread.BeginInvokeOnMainThread(() =>
+        {
+            MediaSeekRequested?.Invoke(requested);
+        });
+    }
+
+    private void OnSmtcShuffleChangeRequested(SystemMediaTransportControls sender, ShuffleEnabledChangeRequestedEventArgs args)
+    {
+        bool shuffle = args.RequestedShuffleEnabled;
+        Log($"SMTC Shuffle requested: {shuffle}");
+        MainThread.BeginInvokeOnMainThread(() =>
+        {
+            MediaShuffleRequested?.Invoke(shuffle);
+        });
+    }
+
+    private void OnSmtcRepeatChangeRequested(SystemMediaTransportControls sender, AutoRepeatModeChangeRequestedEventArgs args)
+    {
+        int repeatMode = args.RequestedAutoRepeatMode switch
+        {
+            MediaPlaybackAutoRepeatMode.List => 1,
+            MediaPlaybackAutoRepeatMode.Track => 2,
+            _ => 0
+        };
+        Log($"SMTC Repeat requested: {args.RequestedAutoRepeatMode} -> {repeatMode}");
+        MainThread.BeginInvokeOnMainThread(() =>
+        {
+            MediaRepeatRequested?.Invoke(repeatMode);
+        });
+    }
+
+    private void UpdateSmtcTimeline(TimeSpan position, TimeSpan duration, bool force = false)
+    {
+        try
+        {
+            if (!force && (DateTime.UtcNow - _lastTimelineUpdateUtc).TotalMilliseconds < 950)
+                return;
+
+            _lastTimelineUpdateUtc = DateTime.UtcNow;
+
+            var safeDuration = duration > TimeSpan.Zero ? duration : TimeSpan.Zero;
+            var safePosition = position >= TimeSpan.Zero
+                ? (safeDuration > TimeSpan.Zero && position > safeDuration ? safeDuration : position)
+                : TimeSpan.Zero;
+
+            var timeline = new SystemMediaTransportControlsTimelineProperties
+            {
+                StartTime = TimeSpan.Zero,
+                MinSeekTime = TimeSpan.Zero,
+                Position = safePosition,
+                MaxSeekTime = safeDuration,
+                EndTime = safeDuration
+            };
+            _smtc.UpdateTimelineProperties(timeline);
+        }
+        catch { }
+    }
+
+    public void UpdateMediaMetadata(string title, string artist, string? thumbnailUrl, bool canPrevious = true, bool canNext = true)
+    {
+        try
+        {
+            _smtc.IsEnabled = true;
+            _smtc.IsPlayEnabled = true;
+            _smtc.IsPauseEnabled = true;
+            _smtc.IsStopEnabled = true;
+            _smtc.IsPreviousEnabled = canPrevious;
+            _smtc.IsNextEnabled = canNext;
+
+            var updater = _smtc.DisplayUpdater;
+            updater.Type = MediaPlaybackType.Music;
+            updater.MusicProperties.Title = string.IsNullOrWhiteSpace(title) ? "Melodium" : title;
+            updater.MusicProperties.Artist = string.IsNullOrWhiteSpace(artist) ? "YouTube Music" : artist;
+            updater.MusicProperties.AlbumArtist = updater.MusicProperties.Artist;
+            updater.MusicProperties.AlbumTitle = "Melodium";
+            updater.Update();
+
+            _thumbnailCts?.Cancel();
+            _thumbnailCts?.Dispose();
+            _thumbnailCts = new CancellationTokenSource();
+            var ct = _thumbnailCts.Token;
+
+            _ = LoadSmtcThumbnailAsync(thumbnailUrl, ct);
+        }
+        catch (Exception ex)
+        {
+            Log($"SMTC UpdateMediaMetadata error: {ex.Message}");
+        }
+    }
+
+    private async Task LoadSmtcThumbnailAsync(string? thumbnailUrl, CancellationToken ct)
+    {
+        try
+        {
+            InMemoryRandomAccessStream? newStream = null;
+            RandomAccessStreamReference? streamRef = null;
+
+            if (!string.IsNullOrWhiteSpace(thumbnailUrl))
+            {
+                string url = thumbnailUrl.Trim();
+                if (url.StartsWith("//", StringComparison.Ordinal)) url = "https:" + url;
+
+                try
+                {
+                    using var req = new HttpRequestMessage(HttpMethod.Get, url);
+                    req.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
+                    using var resp = await SharedAudioHttpClient.SendAsync(req, ct);
+                    if (resp.IsSuccessStatusCode)
+                    {
+                        var bytes = await resp.Content.ReadAsByteArrayAsync(ct);
+                        if (bytes.Length > 0 && !ct.IsCancellationRequested)
+                        {
+                            newStream = new InMemoryRandomAccessStream();
+                            using (var writer = new DataWriter(newStream.GetOutputStreamAt(0)))
+                            {
+                                writer.WriteBytes(bytes);
+                                await writer.StoreAsync();
+                                await writer.FlushAsync();
+                                writer.DetachStream();
+                            }
+                            newStream.Seek(0);
+                            streamRef = RandomAccessStreamReference.CreateFromStream(newStream);
+                        }
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    newStream?.Dispose();
+                    return;
+                }
+                catch
+                {
+                    newStream?.Dispose();
+                    newStream = null;
+                    if (Uri.TryCreate(url, UriKind.Absolute, out var uri))
+                    {
+                        streamRef = RandomAccessStreamReference.CreateFromUri(uri);
+                    }
+                }
+            }
+
+            if (streamRef == null && !ct.IsCancellationRequested)
+            {
+                try
+                {
+                    var fallbackLogo = Path.Combine(AppContext.BaseDirectory, "Resources", "Raw", "logo.png");
+                    if (File.Exists(fallbackLogo))
+                    {
+                        var file = await StorageFile.GetFileFromPathAsync(fallbackLogo);
+                        streamRef = RandomAccessStreamReference.CreateFromFile(file);
+                    }
+                }
+                catch { }
+            }
+
+            if (ct.IsCancellationRequested)
+            {
+                newStream?.Dispose();
+                return;
+            }
+
+            if (streamRef != null)
+            {
+                var oldStream = _currentThumbnailStream;
+                _currentThumbnailStream = newStream;
+
+                var updater = _smtc.DisplayUpdater;
+                updater.Thumbnail = streamRef;
+                updater.Update();
+
+                // Předchozí stream uvolníme s malou prodlevou, až si ho shell přestane číst
+                if (oldStream != null)
+                {
+                    _ = Task.Delay(1500).ContinueWith(_ => { try { oldStream.Dispose(); } catch { } });
+                }
+            }
+        }
+        catch { }
+    }
+
+    public void UpdateMediaModes(bool isShuffle, int repeatMode)
+    {
+        try
+        {
+            _smtc.ShuffleEnabled = isShuffle;
+            _smtc.AutoRepeatMode = repeatMode switch
+            {
+                1 => MediaPlaybackAutoRepeatMode.List,
+                2 => MediaPlaybackAutoRepeatMode.Track,
+                _ => MediaPlaybackAutoRepeatMode.None
+            };
+        }
+        catch { }
+    }
+
+    public void UpdateMediaPlaybackStatus(bool isPlaying, bool isStopped = false)
+    {
+        try
+        {
+            _smtc.PlaybackStatus = isStopped
+                ? MediaPlaybackStatus.Stopped
+                : (isPlaying ? MediaPlaybackStatus.Playing : MediaPlaybackStatus.Paused);
+        }
+        catch { }
+    }
+
+    public void ClearMediaMetadata()
+    {
+        try
+        {
+            _thumbnailCts?.Cancel();
+            _smtc.DisplayUpdater.ClearAll();
+            _smtc.PlaybackStatus = MediaPlaybackStatus.Closed;
+        }
+        catch { }
+    }
+
+    private void OnPositionChanged(MediaPlaybackSession sender, object args)
+    {
+        var pos = sender.Position;
+        var dur = sender.NaturalDuration;
+        UpdateSmtcTimeline(pos, dur);
+
+        MainThread.BeginInvokeOnMainThread(() =>
+        {
+            PositionChanged?.Invoke(pos, dur);
         });
     }
 
     private void OnPlaybackStateChanged(MediaPlaybackSession sender, object args)
     {
+        try
+        {
+            _smtc.PlaybackStatus = sender.PlaybackState switch
+            {
+                MediaPlaybackState.Playing => MediaPlaybackStatus.Playing,
+                MediaPlaybackState.Paused => MediaPlaybackStatus.Paused,
+                MediaPlaybackState.Buffering or MediaPlaybackState.Opening => MediaPlaybackStatus.Changing,
+                _ => MediaPlaybackStatus.Stopped
+            };
+            UpdateSmtcTimeline(sender.Position, sender.NaturalDuration, force: true);
+        }
+        catch { }
+
         MainThread.BeginInvokeOnMainThread(() =>
         {
             PlaybackStateChanged?.Invoke(IsPlaying);
@@ -480,6 +779,7 @@ public class WindowsAudioService : IAudioService, IDisposable
         var clampedPosition = TimeSpan.FromSeconds(Math.Clamp(position.TotalSeconds, 0, maxSeconds));
 
         _player.PlaybackSession.Position = clampedPosition;
+        UpdateSmtcTimeline(clampedPosition, duration, force: true);
         Log($"SeekTo: {clampedPosition}");
     }
 
@@ -498,6 +798,19 @@ public class WindowsAudioService : IAudioService, IDisposable
         if (_disposed) return;
         _disposed = true;
         Stop();
+        try
+        {
+            _thumbnailCts?.Cancel();
+            _thumbnailCts?.Dispose();
+            _currentThumbnailStream?.Dispose();
+            _smtc.ButtonPressed -= OnSmtcButtonPressed;
+            _smtc.PlaybackPositionChangeRequested -= OnSmtcPositionChangeRequested;
+            _smtc.ShuffleEnabledChangeRequested -= OnSmtcShuffleChangeRequested;
+            _smtc.AutoRepeatModeChangeRequested -= OnSmtcRepeatChangeRequested;
+            _smtc.DisplayUpdater.ClearAll();
+            _smtc.IsEnabled = false;
+        }
+        catch { }
         _player.PlaybackSession.PositionChanged -= OnPositionChanged;
         _player.PlaybackSession.PlaybackStateChanged -= OnPlaybackStateChanged;
         _player.MediaEnded -= OnMediaEnded;

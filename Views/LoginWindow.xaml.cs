@@ -29,8 +29,17 @@ public sealed partial class LoginWindow : Window
         AppWindow.Resize(new Windows.Graphics.SizeInt32(860, 680));
         CenterWindow();
 
+        if (App.Services?.GetService(typeof(WebViewAuthService)) is WebViewAuthService authSvc)
+        {
+            authSvc.SetLoginWindowOpen(true);
+        }
+
         this.Closed += (s, e) =>
         {
+            if (App.Services?.GetService(typeof(WebViewAuthService)) is WebViewAuthService svc)
+            {
+                svc.SetLoginWindowOpen(false);
+            }
             try
             {
                 LoginWebView?.Close();
@@ -96,35 +105,41 @@ public sealed partial class LoginWindow : Window
         {
             if (sender.CoreWebView2 != null)
             {
-                var cookieManager = sender.CoreWebView2.CookieManager;
-                var cookieList = await cookieManager.GetCookiesAsync("https://music.youtube.com");
-                
-                var targetCookies = new List<Cookie>();
-                bool hasSapisid = false;
-                bool hasPapisid = false;
-                bool hasSsid = false;
-                bool hasHsid = false;
-                bool hasSapsid = false;
-
-                foreach (var c in cookieList)
+                // Počkáme, až se skutečně ocitneme zpět na music.youtube.com (ne uprostřed přihlašování na accounts.google.com)
+                var host = sender.Source?.Host ?? "";
+                if (!host.EndsWith("music.youtube.com", StringComparison.OrdinalIgnoreCase))
                 {
-                    targetCookies.Add(new Cookie(c.Name, c.Value, c.Path, c.Domain));
-                    if (c.Name == "SAPISID") hasSapisid = true;
-                    if (c.Name == "__Secure-3PAPISID") hasPapisid = true;
-                    if (c.Name == "SSID") hasSsid = true;
-                    if (c.Name == "HSID") hasHsid = true;
-                    if (c.Name == "SID") hasSapsid = true;
+                    return;
                 }
 
-                if ((hasSapisid || hasPapisid) && (hasSsid || hasHsid || hasSapsid))
+                var cookieManager = sender.CoreWebView2.CookieManager;
+                var targetCookies = await WebViewAuthService.ExtractAuthCookiesAsync(cookieManager);
+
+                if (WebViewAuthService.HasValidAuthCookies(targetCookies))
                 {
                     _isLoggingIn = true;
                     LoadingRing.IsActive = true;
                     LoadingPanel.Visibility = Visibility.Visible;
                     LoadingStatusText.Text = "Přihlášení úspěšné, načítám vaši hudební knihovnu...";
 
-                    await _viewModel.SaveSessionAsync(targetCookies);
-                    
+                    string? clientVersion = null;
+                    try
+                    {
+                        var verRaw = await sender.CoreWebView2.ExecuteScriptAsync(
+                            "(function(){ try { return (window.ytcfg && window.ytcfg.get) ? (window.ytcfg.get('INNERTUBE_CLIENT_VERSION') || '') : ''; } catch(e){ return ''; } })()");
+                        if (!string.IsNullOrWhiteSpace(verRaw))
+                        {
+                            var parsed = verRaw.Trim().Trim('"');
+                            if (parsed.StartsWith("1.", StringComparison.Ordinal))
+                            {
+                                clientVersion = parsed;
+                            }
+                        }
+                    }
+                    catch { }
+
+                    await _viewModel.SaveSessionAsync(targetCookies, clientVersion);
+
                     this.Close();
                 }
             }

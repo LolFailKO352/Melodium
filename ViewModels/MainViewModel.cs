@@ -20,6 +20,16 @@ public partial class MainViewModel : ObservableObject
     private readonly IAudioService _audioService;
     private readonly TranslationService _translationService;
     private readonly UpdateService _updateService;
+    private readonly WebViewAuthService _webViewAuthService;
+    private readonly PlaybackTelemetryService _telemetryService;
+    private readonly RecapStatsService _recapStatsService;
+    private readonly GoogleCastService _castService;
+    private readonly YouTubeLoungeReceiverService _loungeReceiver;
+    private DateTime _lastCastVolumeSendUtc = DateTime.MinValue;
+    private DateTime _lastSessionCheckUtc = DateTime.MinValue;
+    private string? _lastMelodiumReportedVideoId;
+    private string? _dismissedCrossDeviceVideoId;
+    private System.Threading.Timer? _continuityPollTimer;
     private UpdateCheckResult? _lastUpdateResult;
     private System.Threading.CancellationTokenSource? _updateDownloadCts;
     private System.Threading.CancellationTokenSource? _downloadCts;
@@ -42,6 +52,7 @@ public partial class MainViewModel : ObservableObject
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsNotLoggedIn))]
     [NotifyPropertyChangedFor(nameof(UserAccountTooltip))]
+    [NotifyPropertyChangedFor(nameof(ShowDefaultUserAvatar))]
     public partial bool IsLoggedIn { get; set; }
 
     public bool IsNotLoggedIn => !IsLoggedIn;
@@ -50,8 +61,31 @@ public partial class MainViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(UserAccountTooltip))]
     public partial string UserProfileName { get; set; } = "Nepřihlášen";
 
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasUserAvatar))]
+    [NotifyPropertyChangedFor(nameof(ShowDefaultUserAvatar))]
+    public partial string? UserAvatarUrl { get; set; }
+
+    public bool HasUserAvatar => IsLoggedIn && !string.IsNullOrWhiteSpace(UserAvatarUrl);
+    public bool ShowDefaultUserAvatar => IsLoggedIn && string.IsNullOrWhiteSpace(UserAvatarUrl);
+
+    [ObservableProperty]
+    public partial UserProfileModel UserProfile { get; set; } = new();
+
+    [ObservableProperty]
+    public partial bool IsProfileLoading { get; set; }
+
+    [ObservableProperty]
+    public partial bool HasProfileHistory { get; set; }
+
+    [ObservableProperty]
+    public partial bool HasProfilePlaylists { get; set; }
+
+    [ObservableProperty]
+    public partial bool HasProfileRecapPlaylists { get; set; }
+
     public string UserAccountTooltip => IsLoggedIn
-        ? $"Přihlášen jako: {UserProfileName}"
+        ? $"Přihlášen jako: {UserProfileName} (kliknutím otevřete profil)"
         : "Nepřihlášen (kliknutím se přihlásíte)";
 
     // --- Lokalizace ---
@@ -101,6 +135,109 @@ public partial class MainViewModel : ObservableObject
         Preferences.Default.Set("IsCloseToTrayEnabled", value);
     }
 
+    [ObservableProperty] public partial bool IsGoogleTelemetryEnabled { get; set; } = true;
+    [ObservableProperty] public partial string GoogleTelemetryStatusText { get; set; } = "Google Recap & Historie: Aktivní";
+
+    partial void OnIsGoogleTelemetryEnabledChanged(bool value)
+    {
+        Preferences.Default.Set("IsGoogleTelemetryEnabled", value);
+        if (_telemetryService != null)
+        {
+            _telemetryService.IsEnabled = value;
+        }
+        UpdateGoogleTelemetryStatusText();
+    }
+
+    [ObservableProperty] public partial string SelectedRecapPeriod { get; set; } = "Month";
+    [ObservableProperty] public partial RecapSummaryModel LocalRecap { get; set; } = new();
+    public ObservableCollection<RecapArtistStat> RecapTopArtists { get; } = new();
+    public ObservableCollection<RecapSongStat> RecapTopSongs { get; } = new();
+    [ObservableProperty] public partial bool HasLocalRecapData { get; set; }
+    [ObservableProperty] public partial bool HasRecapTopArtists { get; set; }
+    [ObservableProperty] public partial bool HasRecapTopSongs { get; set; }
+
+    // --- Google Cast & YouTube Lounge Receiver (ovládání z telefonu) ---
+    public ObservableCollection<CastDeviceModel> CastDevices { get; } = new();
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CastButtonTooltip))]
+    public partial bool IsCasting { get; set; }
+
+    [ObservableProperty]
+    public partial bool IsCastScanning { get; set; }
+
+    [ObservableProperty]
+    public partial bool HasCastDevices { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CastButtonTooltip))]
+    public partial string? ConnectedCastDeviceName { get; set; }
+
+    [ObservableProperty]
+    public partial string CastStatusMessage { get; set; } = "Klikněte na Hledat (Cast / Xbox DLNA / TV DIAL) nebo zadejte TV kód z Xboxu.";
+
+    [ObservableProperty]
+    public partial int CastTransportModeIndex { get; set; } = 0; // 0 = Auto, 1 = YouTube MDX, 2 = Audio Cast
+
+    [ObservableProperty]
+    public partial string ManualCastIp { get; set; } = string.Empty;
+
+    [ObservableProperty]
+    public partial string XboxTvCodeInput { get; set; } = string.Empty;
+
+    public string CastButtonTooltip => IsCasting
+        ? $"Odesílá se na: {ConnectedCastDeviceName}"
+        : "Odeslat na Cast / Xbox / TV / DLNA & ovládání z telefonu";
+
+    [ObservableProperty]
+    public partial bool IsLoungeReceiverEnabled { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(LoungePairingHintText))]
+    public partial int LoungePairingTargetIndex { get; set; } = 0; // 0 = YouTube Music (theme=m), 1 = YouTube (theme=cl)
+
+    public string LoungePairingHintText => LoungePairingTargetIndex == 1
+        ? "V mobilní aplikaci YouTube klepni na Cast → Propojit pomocí kódu TV a zadej tento kód."
+        : "V mobilní aplikaci YouTube Music klepni na Cast → Propojit pomocí kódu TV a zadej tento kód.";
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasLoungePairingCode))]
+    public partial string? LoungePairingCode { get; set; }
+
+    public bool HasLoungePairingCode => !string.IsNullOrWhiteSpace(LoungePairingCode);
+
+    [ObservableProperty]
+    public partial string LoungeStatusText { get; set; } = "Vypnuto";
+
+    partial void OnLoungePairingTargetIndexChanged(int value)
+    {
+        if (_loungeReceiver == null) return;
+        _loungeReceiver.SelectedPairingTarget = value == 1
+            ? LoungePairingTarget.YouTube
+            : LoungePairingTarget.YouTubeMusic;
+        SyncLoungeStateToUi();
+    }
+
+    partial void OnIsLoungeReceiverEnabledChanged(bool value)
+    {
+        Preferences.Default.Set("IsLoungeReceiverEnabled", value);
+        if (_loungeReceiver == null) return;
+
+        if (value)
+        {
+            _ = Task.Run(async () =>
+            {
+                await _loungeReceiver.StartAsync();
+                SyncLoungeStateToUi();
+            });
+        }
+        else
+        {
+            _loungeReceiver.Stop();
+            SyncLoungeStateToUi();
+        }
+    }
+
     [ObservableProperty] public partial string TextExitApp { get; set; } = "Exit Application";
     [ObservableProperty] public partial string TextExitAppDesc { get; set; } = "Completely exits Melodium and frees all background processes.";
     [ObservableProperty] public partial string TextExitButton { get; set; } = "Exit application";
@@ -108,7 +245,7 @@ public partial class MainViewModel : ObservableObject
     // --- Aktualizace aplikace ---
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(AppVersionDisplay))]
-    public partial string CurrentAppVersion { get; set; } = "1.9.0";
+    public partial string CurrentAppVersion { get; set; } = "2.0.0";
 
     public string AppVersionDisplay => $"Version {CurrentAppVersion} (Windows App SDK)";
 
@@ -483,8 +620,18 @@ public partial class MainViewModel : ObservableObject
 
     partial void OnCurrentSongChanged(SongModel? value)
     {
+        if (value != null)
+        {
+            _audioService.UpdateMediaMetadata(value.Title, value.Artist, value.ThumbnailUrl, canPrevious: true, canNext: true);
+        }
+        else
+        {
+            _audioService.ClearMediaMetadata();
+        }
+
         if (_isRestoringSession)
         {
+            _audioService.UpdateMediaPlaybackStatus(false);
             UpdateQueuePlayingStates();
             return;
         }
@@ -494,6 +641,7 @@ public partial class MainViewModel : ObservableObject
         DurationSeconds = 0;
         double dur = DiscordRpcService.ParseDurationToSeconds(value?.Duration);
         _discordRpcService?.UpdatePlaybackState(value, IsPlaying, 0, dur);
+        _loungeReceiver?.UpdateLocalState(value, IsPlaying, 0, dur, (int)(Volume * 100), pushImmediately: true);
         UpdateQueuePlayingStates();
     }
 
@@ -519,6 +667,7 @@ public partial class MainViewModel : ObservableObject
     {
         PlayPauseIcon = value ? "⏸" : "▶";
         _discordRpcService?.UpdatePlaybackState(CurrentSong, value, PositionSeconds, DurationSeconds);
+        _loungeReceiver?.UpdateLocalState(CurrentSong, value, PositionSeconds, DurationSeconds, (int)(Volume * 100), pushImmediately: true);
         UpdateQueuePlayingStates();
     }
 
@@ -557,7 +706,15 @@ public partial class MainViewModel : ObservableObject
     partial void OnVolumeChanged(double value)
     {
         _audioService.Volume = (float)value;
+        _telemetryService?.SetVolume(value);
         VolumePercentageText = $"{(int)(value * 100)} %";
+
+        if (IsCasting && _castService != null && (DateTime.UtcNow - _lastCastVolumeSendUtc).TotalMilliseconds >= 120)
+        {
+            _lastCastVolumeSendUtc = DateTime.UtcNow;
+            _ = _castService.SetVolumeAsync(value);
+        }
+        _loungeReceiver?.UpdateLocalState(CurrentSong, IsPlaying, PositionSeconds, DurationSeconds, (int)(value * 100));
         
         if (value <= 0)
             VolumeIcon = "\uE74F"; // Mute
@@ -614,7 +771,16 @@ public partial class MainViewModel : ObservableObject
         !HasPlaylistResults;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasArtistAlbums))]
+    [NotifyPropertyChangedFor(nameof(HasArtistSingles))]
+    [NotifyPropertyChangedFor(nameof(HasArtistRelatedArtists))]
+    [NotifyPropertyChangedFor(nameof(HasArtistFeaturedPlaylists))]
     public partial ArtistDetailsModel? CurrentArtist { get; set; }
+
+    public bool HasArtistAlbums => CurrentArtist?.Albums.Count > 0;
+    public bool HasArtistSingles => CurrentArtist?.Singles.Count > 0;
+    public bool HasArtistRelatedArtists => CurrentArtist?.RelatedArtists.Count > 0;
+    public bool HasArtistFeaturedPlaylists => CurrentArtist?.FeaturedPlaylists.Count > 0;
 
     [ObservableProperty]
     public partial bool IsArtistLoading { get; set; }
@@ -903,7 +1069,7 @@ public partial class MainViewModel : ObservableObject
     private readonly DiscordRpcService _discordRpcService;
     private readonly LyricsService _lyricsService;
 
-    public MainViewModel(MelodiumService ytService, IAudioService audioService, TranslationService translationService, DiscordRpcService discordRpcService, LyricsService lyricsService, UpdateService updateService)
+    public MainViewModel(MelodiumService ytService, IAudioService audioService, TranslationService translationService, DiscordRpcService discordRpcService, LyricsService lyricsService, UpdateService updateService, WebViewAuthService webViewAuthService, PlaybackTelemetryService telemetryService, RecapStatsService recapStatsService, GoogleCastService castService, YouTubeLoungeReceiverService loungeReceiver)
     {
         _ytService = ytService;
         _audioService = audioService;
@@ -911,6 +1077,63 @@ public partial class MainViewModel : ObservableObject
         _discordRpcService = discordRpcService;
         _lyricsService = lyricsService;
         _updateService = updateService;
+        _webViewAuthService = webViewAuthService;
+        _telemetryService = telemetryService;
+        _recapStatsService = recapStatsService;
+        _castService = castService;
+        _loungeReceiver = loungeReceiver;
+
+        var savedClientVer = Preferences.Default.Get<string?>("ytm_client_version", null);
+        if (!string.IsNullOrWhiteSpace(savedClientVer))
+        {
+            _ytService.SetClientVersion(savedClientVer);
+        }
+
+        _ytService.OnAuthRefreshRequested = () => TrySilentRefreshSessionAsync(force: false);
+        _ytService.CookiesUpdated += PersistUpdatedCookies;
+
+        IsGoogleTelemetryEnabled = Preferences.Default.Get("IsGoogleTelemetryEnabled", true);
+        _telemetryService.IsEnabled = IsGoogleTelemetryEnabled;
+        _telemetryService.SetVolume(Volume);
+        _telemetryService.TelemetryPingSent += _ => MainThread.BeginInvokeOnMainThread(UpdateGoogleTelemetryStatusText);
+        _recapStatsService.StatsUpdated += () => MainThread.BeginInvokeOnMainThread(RefreshLocalRecap);
+        UpdateGoogleTelemetryStatusText();
+        RefreshLocalRecap();
+
+        // Google Cast události
+        _castService.PlaybackStateUpdated += OnCastPlaybackStateUpdated;
+        _castService.RemoteMediaFinished += () => MainThread.BeginInvokeOnMainThread(() =>
+        {
+            if (IsCasting) OnAudioMediaEnded();
+        });
+        _castService.Disconnected += name => MainThread.BeginInvokeOnMainThread(() =>
+        {
+            IsCasting = false;
+            ConnectedCastDeviceName = null;
+            CastStatusMessage = $"Odpojeno od {name}.";
+            StatusMessage = $"Google Cast odpojeno ({name}).";
+        });
+
+        // Načíst dříve spárovaná Xbox / TV zařízení (TV kód) do seznamu
+        foreach (var saved in _castService.GetSavedLoungeDevices())
+        {
+            CastDevices.Add(saved);
+        }
+        HasCastDevices = CastDevices.Count > 0;
+
+        // YouTube Lounge Receiver (ovládání Melodia z telefonu)
+        _loungeReceiver.StatusChanged += SyncLoungeStateToUi;
+        _loungeReceiver.CommandReceived += cmd => _ = HandleLoungeRemoteCommandAsync(cmd);
+        IsLoungeReceiverEnabled = Preferences.Default.Get("IsLoungeReceiverEnabled", false);
+
+        // Periodická kontrola oboustranného Continuity (pouze když Melodium zrovna nehraje, každých 90 s)
+        _continuityPollTimer = new System.Threading.Timer(_ =>
+        {
+            if (IsLoggedIn && !IsPlaying)
+            {
+                _ = CheckCrossDeviceResumeAsync(ignoreDismissed: false);
+            }
+        }, null, TimeSpan.FromSeconds(90), TimeSpan.FromSeconds(90));
 
         CurrentAppVersion = UpdateService.GetCurrentVersionDisplay();
 
@@ -931,6 +1154,44 @@ public partial class MainViewModel : ObservableObject
         _audioService.MediaEnded += OnAudioMediaEnded;
         _audioService.PlaybackStateChanged += OnAudioPlaybackStateChanged;
         _audioService.PlaybackError += OnAudioPlaybackError;
+
+        // Windows SMTC (notifikační centrum, zamykací obrazovka, klávesnice, Bluetooth sluchátka)
+        _audioService.MediaPlayRequested += () =>
+        {
+            if (!IsPlaying && CurrentSong != null)
+            {
+                _ = PlayPauseAsync();
+            }
+        };
+        _audioService.MediaPauseRequested += () =>
+        {
+            if (IsPlaying)
+            {
+                _ = PlayPauseAsync();
+            }
+        };
+        _audioService.MediaStopRequested += () =>
+        {
+            _audioService.Stop();
+            IsPlaying = false;
+            _audioService.UpdateMediaPlaybackStatus(false, isStopped: true);
+        };
+        _audioService.MediaNextRequested += () => _ = PlayNextSongAsync();
+        _audioService.MediaPreviousRequested += () => _ = PlayPreviousSongAsync();
+        _audioService.MediaSeekRequested += pos => SeekTo(pos);
+        _audioService.MediaShuffleRequested += requested =>
+        {
+            if (IsShuffle != requested)
+            {
+                ToggleShuffle();
+            }
+        };
+        _audioService.MediaRepeatRequested += requestedMode =>
+        {
+            RepeatMode = Math.Clamp(requestedMode, 0, 2);
+            _audioService.UpdateMediaModes(IsShuffle, RepeatMode);
+        };
+        _audioService.UpdateMediaModes(IsShuffle, RepeatMode);
 
         // Načtení jazyků
         var cultures = CultureInfo.GetCultures(CultureTypes.NeutralCultures)
@@ -975,6 +1236,9 @@ public partial class MainViewModel : ObservableObject
 
     private void OnAudioPositionChanged(TimeSpan position, TimeSpan duration)
     {
+        _telemetryService.OnPositionTick(position.TotalSeconds, duration.TotalSeconds, IsPlaying);
+        _recapStatsService.OnPlaybackTick(IsPlaying);
+
         MainThread.BeginInvokeOnMainThread(() =>
         {
             PositionSeconds = position.TotalSeconds;
@@ -1100,6 +1364,9 @@ public partial class MainViewModel : ObservableObject
 
     private void OnAudioMediaEnded()
     {
+        _telemetryService.OnTrackEnded(CurrentSong, DurationSeconds > 0 ? DurationSeconds : PositionSeconds, willRepeatSameTrack: false);
+        _recapStatsService.CommitCurrentSession();
+
         MainThread.BeginInvokeOnMainThread(() =>
         {
             if (RepeatMode == 2) // Repeat Song
@@ -1115,6 +1382,16 @@ public partial class MainViewModel : ObservableObject
 
     private void OnAudioPlaybackStateChanged(bool playing)
     {
+        _recapStatsService.OnPlaybackStateChanged(playing);
+        if (playing)
+        {
+            _telemetryService.OnResumed(PositionSeconds);
+        }
+        else
+        {
+            _telemetryService.OnPaused(PositionSeconds);
+        }
+
         MainThread.BeginInvokeOnMainThread(() =>
         {
             IsPlaying = playing;
@@ -1147,12 +1424,28 @@ public partial class MainViewModel : ObservableObject
         {
             _ = LoadLibraryAsync();
         }
+        else if (viewName == "Profile")
+        {
+            _ = LoadUserProfileAsync();
+        }
     }
 
     [RelayCommand]
     public void GoBack()
     {
         CurrentView = !string.IsNullOrEmpty(_previousView) ? _previousView : "Home";
+    }
+
+    [RelayCommand]
+    public async Task OpenProfileAsync()
+    {
+        if (!IsLoggedIn)
+        {
+            Navigate("Login");
+            return;
+        }
+        Navigate("Profile");
+        await Task.CompletedTask;
     }
 
     [RelayCommand]
@@ -1177,7 +1470,7 @@ public partial class MainViewModel : ObservableObject
         }
         else if (param is string str)
         {
-            if (str.StartsWith("UC"))
+            if (str.StartsWith("UC", StringComparison.Ordinal))
             {
                 artistId = str;
             }
@@ -1192,27 +1485,77 @@ public partial class MainViewModel : ObservableObject
             return;
         }
 
-        if (CurrentView != "Artist")
+        MainThread.BeginInvokeOnMainThread(() =>
         {
-            _previousView = CurrentView;
+            if (CurrentView != "Artist")
+            {
+                _previousView = CurrentView;
+            }
+
+            CurrentArtist = new ArtistDetailsModel
+            {
+                Id = artistId ?? string.Empty,
+                Name = !string.IsNullOrWhiteSpace(artistName) ? artistName : "Načítám..."
+            };
+            CurrentView = "Artist";
+            IsArtistLoading = true;
+            StatusMessage = $"Načítám interpreta {artistName ?? artistId}...";
+        });
+
+        try
+        {
+            var details = await _ytService.GetArtistDetailsAsync(artistId, artistName);
+            MainThread.BeginInvokeOnMainThread(() =>
+            {
+                if (details != null)
+                {
+                    CurrentArtist = details;
+                    OnPropertyChanged(nameof(HasArtistAlbums));
+                    OnPropertyChanged(nameof(HasArtistSingles));
+                    OnPropertyChanged(nameof(HasArtistRelatedArtists));
+                    OnPropertyChanged(nameof(HasArtistFeaturedPlaylists));
+                    StatusMessage = $"Zobrazen interpret: {details.Name}";
+                }
+                else
+                {
+                    StatusMessage = "Nepodařilo se načíst informace o interpretovi.";
+                }
+                IsArtistLoading = false;
+            });
+        }
+        catch (Exception ex)
+        {
+            MainThread.BeginInvokeOnMainThread(() =>
+            {
+                StatusMessage = $"Chyba při načítání interpreta: {ex.Message}";
+                IsArtistLoading = false;
+            });
+        }
+    }
+
+    [RelayCommand]
+    public async Task PlayArtistSongItemAsync(SongModel? song)
+    {
+        if (song == null || CurrentArtist == null || CurrentArtist.TopSongs.Count == 0)
+        {
+            await PlaySongAsync(song);
+            return;
         }
 
-        CurrentView = "Artist";
-        IsArtistLoading = true;
-        StatusMessage = $"Načítám interpreta {artistName ?? artistId}...";
-
-        var details = await _ytService.GetArtistDetailsAsync(artistId, artistName);
-        if (details != null)
+        PlaybackQueue.Clear();
+        _originalQueue.Clear();
+        int startIndex = 0;
+        for (int i = 0; i < CurrentArtist.TopSongs.Count; i++)
         {
-            CurrentArtist = details;
-            StatusMessage = $"Zobrazen interpret: {details.Name}";
-        }
-        else
-        {
-            StatusMessage = "Nepodařilo se načíst informace o interpretovi.";
+            var s = CurrentArtist.TopSongs[i];
+            PlaybackQueue.Add(s);
+            _originalQueue.Add(s);
+            if (s.VideoId == song.VideoId) startIndex = i;
         }
 
-        IsArtistLoading = false;
+        CurrentQueueIndex = startIndex;
+        IsShuffle = false;
+        await PlayQueueCurrentSongAsync();
     }
 
     [RelayCommand]
@@ -1800,6 +2143,51 @@ public partial class MainViewModel : ObservableObject
     }
 
     [RelayCommand]
+    public async Task OpenAlbumAsync(AlbumModel? album)
+    {
+        if (album == null || string.IsNullOrWhiteSpace(album.Id)) return;
+
+        var albumAsPlaylist = new PlaylistModel
+        {
+            Id = album.Id,
+            Title = album.Title,
+            Creator = album.ReleaseYear > 0 ? $"{album.ArtistName} • {album.ReleaseYear}" : album.ArtistName,
+            ThumbnailUrl = album.ThumbnailUrl,
+            CanEdit = false
+        };
+
+        await OpenPlaylistAsync(albumAsPlaylist);
+    }
+
+    [RelayCommand]
+    public async Task PlayPlaylistSongItemAsync(SongModel? song)
+    {
+        if (song == null || CurrentPlaylistSongs.Count == 0)
+        {
+            await PlaySongAsync(song);
+            return;
+        }
+
+        PlaybackQueue.Clear();
+        _originalQueue.Clear();
+        int startIndex = 0;
+        for (int i = 0; i < CurrentPlaylistSongs.Count; i++)
+        {
+            var s = CurrentPlaylistSongs[i];
+            PlaybackQueue.Add(s);
+            _originalQueue.Add(s);
+            if (!string.IsNullOrEmpty(song.SetVideoId) ? s.SetVideoId == song.SetVideoId : s.VideoId == song.VideoId)
+            {
+                startIndex = i;
+            }
+        }
+
+        CurrentQueueIndex = startIndex;
+        IsShuffle = false;
+        await PlayQueueCurrentSongAsync();
+    }
+
+    [RelayCommand]
     public async Task PlayPlaylistAsync(PlaylistModel? playlist)
     {
         if (playlist == null) return;
@@ -1872,6 +2260,29 @@ public partial class MainViewModel : ObservableObject
         {
             _isRestoredSessionPending = false;
             await PlayQueueCurrentSongAsync(seekToSeconds: _restoredPositionSeconds);
+            return;
+        }
+
+        if (IsCasting)
+        {
+            if (IsPlaying)
+            {
+                await _castService.PauseAsync();
+                IsPlaying = false;
+                _telemetryService.OnPaused(PositionSeconds);
+                _recapStatsService.OnPlaybackStateChanged(false);
+                _audioService.UpdateMediaPlaybackStatus(false);
+                SavePlaybackSession();
+            }
+            else
+            {
+                await _castService.PlayAsync();
+                IsPlaying = true;
+                _telemetryService.OnResumed(PositionSeconds);
+                _recapStatsService.OnPlaybackStateChanged(true);
+                _audioService.UpdateMediaPlaybackStatus(true);
+            }
+            _loungeReceiver.UpdateLocalState(CurrentSong, IsPlaying, PositionSeconds, DurationSeconds, (int)(Volume * 100), pushImmediately: true);
             return;
         }
 
@@ -2065,6 +2476,63 @@ public partial class MainViewModel : ObservableObject
 
         try
         {
+            // 0. GOOGLE CAST PATH: Pokud odesíláme na Chromecast / TV / Nest reproduktor
+            if (IsCasting && _castService.IsConnected)
+            {
+                StatusMessage = $"Odesílám na {ConnectedCastDeviceName}: {song.Title}...";
+                EnsureInfiniteQueue(song.VideoId);
+
+                string? castLocalFile = null;
+                string? castDirectUrl = null;
+
+                if (!_castService.IsUsingYouTubeMdx)
+                {
+                    // Pro Google Nest / Home reproduktory připravíme spolehlivý LAN .aac stream z AudioCache
+                    if (_audioService.TryGetCachedAudio(song.VideoId, out var existingCache))
+                    {
+                        castLocalFile = existingCache;
+                    }
+                    else
+                    {
+                        await _ytService.EnsureInitializedAsync();
+                        castDirectUrl = await _ytService.GetAudioStreamUrlAsync(song.VideoId, $"{song.Title} {song.Artist}");
+                        if (!string.IsNullOrWhiteSpace(castDirectUrl))
+                        {
+                            await _audioService.PrefetchSongAsync(song.VideoId, castDirectUrl, token);
+                            if (_audioService.TryGetCachedAudio(song.VideoId, out var newlyCached))
+                            {
+                                castLocalFile = newlyCached;
+                            }
+                        }
+                    }
+                }
+
+                bool castOk = await _castService.PlaySongAsync(
+                    song,
+                    PlaybackQueue.ToList(),
+                    CurrentQueueIndex,
+                    localCachedAudioFile: castLocalFile,
+                    directStreamUrl: castDirectUrl,
+                    startPositionSeconds: seekToSeconds);
+
+                if (castOk)
+                {
+                    IsPlaying = true;
+                    _audioService.UpdateMediaPlaybackStatus(true);
+                    _lastMelodiumReportedVideoId = song.VideoId;
+                    _telemetryService.StartTrackSession(song, seekToSeconds, DurationSeconds);
+                    _recapStatsService.StartTrack(song);
+                    _loungeReceiver.UpdateLocalState(song, true, seekToSeconds, DurationSeconds, (int)(Volume * 100), pushImmediately: true);
+                    StatusMessage = $"📺 {ConnectedCastDeviceName}: {song.Title}";
+                    TriggerPrefetchNextSong();
+                }
+                else
+                {
+                    StatusMessage = $"Nepodařilo se přehrát na {ConnectedCastDeviceName}.";
+                }
+                return;
+            }
+
             // 1. FAST PATH: Okamžité přehrání z lokální diskové mezipaměti (0ms čekání na síť)
             if (_audioService.TryGetCachedAudio(song.VideoId, out var cachedPath))
             {
@@ -2077,6 +2545,11 @@ public partial class MainViewModel : ObservableObject
                 {
                     MainThread.BeginInvokeOnMainThread(() => StatusMessage = $"{song.Title} — {msg}");
                 });
+
+                // Započítat přehrání i při startu z lokální diskové cache (Google Recap/Historie + lokální Melodium Recap)
+                _lastMelodiumReportedVideoId = song.VideoId;
+                _telemetryService.StartTrackSession(song, seekToSeconds, DurationSeconds);
+                _recapStatsService.StartTrack(song);
 
                 if (seekToSeconds > 0)
                 {
@@ -2113,6 +2586,11 @@ public partial class MainViewModel : ObservableObject
                         StatusMessage = $"{song.Title} — {msg}";
                     });
                 }, videoId: song.VideoId);
+
+                // Započítat přehrání do Google Recap/Historie a lokálního Melodium Recapu
+                _lastMelodiumReportedVideoId = song.VideoId;
+                _telemetryService.StartTrackSession(song, seekToSeconds, DurationSeconds);
+                _recapStatsService.StartTrack(song);
 
                 if (seekToSeconds > 0)
                 {
@@ -2169,9 +2647,469 @@ public partial class MainViewModel : ObservableObject
 
     public void SeekTo(TimeSpan position)
     {
-        _audioService.SeekTo(position);
+        double oldPos = PositionSeconds;
+        if (IsCasting && _castService.IsConnected)
+        {
+            _ = _castService.SeekAsync(position.TotalSeconds);
+            PositionSeconds = position.TotalSeconds;
+            PositionText = position.ToString(@"m\:ss");
+        }
+        else
+        {
+            _audioService.SeekTo(position);
+        }
+        _telemetryService.OnSeeked(oldPos, position.TotalSeconds);
         _discordRpcService?.UpdatePlaybackState(CurrentSong, IsPlaying, position.TotalSeconds, DurationSeconds);
+        _loungeReceiver?.UpdateLocalState(CurrentSong, IsPlaying, position.TotalSeconds, DurationSeconds, (int)(Volume * 100), pushImmediately: true);
     }
+
+    #region Google Cast & YouTube Lounge Receiver Commands
+
+    private CastTransportMode GetSelectedCastMode() => CastTransportModeIndex switch
+    {
+        1 => CastTransportMode.YouTubeMdx,
+        2 => CastTransportMode.DefaultAudioReceiver,
+        _ => CastTransportMode.Auto
+    };
+
+    [RelayCommand]
+    public async Task ScanCastDevicesAsync()
+    {
+        if (IsCastScanning) return;
+
+        MainThread.BeginInvokeOnMainThread(() =>
+        {
+            IsCastScanning = true;
+            CastStatusMessage = "Hledám Chromecast, Android TV a Google Nest v místní síti...";
+        });
+
+        try
+        {
+            var found = await _castService.DiscoverDevicesAsync(TimeSpan.FromSeconds(3.2));
+            MainThread.BeginInvokeOnMainThread(() =>
+            {
+                // Zachovat případná ručně přidaná nebo připojená zařízení (deduplikace podle Id, ne jen IP,
+                // protože Xbox může současně nabízet DLNA Audio i YouTube DIAL na stejné IP adrese)
+                var manualOrConnected = CastDevices.Where(d => d.IsManual || d.IsConnected).ToList();
+                CastDevices.Clear();
+                foreach (var d in manualOrConnected)
+                {
+                    if (!found.Any(f => string.Equals(f.Id, d.Id, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        CastDevices.Add(d);
+                    }
+                }
+                foreach (var d in found)
+                {
+                    if (_castService.ConnectedDevice != null &&
+                        string.Equals(_castService.ConnectedDevice.Id, d.Id, StringComparison.OrdinalIgnoreCase))
+                    {
+                        d.IsConnected = true;
+                    }
+                    CastDevices.Add(d);
+                }
+
+                HasCastDevices = CastDevices.Count > 0;
+                CastStatusMessage = HasCastDevices
+                    ? $"Nalezeno {CastDevices.Count} zařízení (Cast / Xbox / DLNA / TV)."
+                    : "Žádné zařízení nenalezeno v síti. Můžeš zadat 12místný TV kód z Xboxu / TV nebo ruční IP níže.";
+            });
+        }
+        catch (Exception ex)
+        {
+            MainThread.BeginInvokeOnMainThread(() =>
+            {
+                CastStatusMessage = $"Chyba hledání Cast zařízení: {ex.Message}";
+            });
+        }
+        finally
+        {
+            MainThread.BeginInvokeOnMainThread(() => IsCastScanning = false);
+        }
+    }
+
+    [RelayCommand]
+    public async Task PairXboxTvCodeAsync()
+    {
+        string raw = (XboxTvCodeInput ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace(raw)) return;
+
+        MainThread.BeginInvokeOnMainThread(() =>
+        {
+            IsCastScanning = true;
+            CastStatusMessage = "Páruji s Xboxem / TV přes TV kód...";
+            StatusMessage = "Připojuji Xbox / TV přes YouTube Lounge...";
+        });
+
+        try
+        {
+            double handoffPosition = PositionSeconds;
+            bool wasPlayingLocally = IsPlaying && CurrentSong != null;
+            if (wasPlayingLocally) _audioService.Pause();
+
+            var (ok, device, message) = await _castService.PairWithTvCodeAsync(raw);
+            MainThread.BeginInvokeOnMainThread(() =>
+            {
+                CastStatusMessage = message;
+                if (device != null && !CastDevices.Any(d => string.Equals(d.Id, device.Id, StringComparison.OrdinalIgnoreCase)))
+                {
+                    CastDevices.Insert(0, device);
+                    HasCastDevices = true;
+                }
+                if (ok && device != null)
+                {
+                    IsCasting = true;
+                    ConnectedCastDeviceName = device.FriendlyName;
+                    XboxTvCodeInput = string.Empty;
+                    StatusMessage = $"🎮 Připojeno k {device.FriendlyName} (YouTube Lounge)";
+                }
+                else
+                {
+                    StatusMessage = message;
+                }
+            });
+
+            if (ok && CurrentSong != null)
+            {
+                await PlayQueueCurrentSongAsync(seekToSeconds: handoffPosition);
+            }
+        }
+        catch (Exception ex)
+        {
+            MainThread.BeginInvokeOnMainThread(() =>
+            {
+                CastStatusMessage = $"Chyba párování: {ex.Message}";
+            });
+        }
+        finally
+        {
+            MainThread.BeginInvokeOnMainThread(() => IsCastScanning = false);
+        }
+    }
+
+    [RelayCommand]
+    public async Task ConnectManualCastIpAsync()
+    {
+        string raw = (ManualCastIp ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace(raw)) return;
+
+        string ip = raw;
+        int port = 8009;
+        if (raw.Contains(':'))
+        {
+            var parts = raw.Split(':');
+            ip = parts[0].Trim();
+            if (parts.Length > 1 && int.TryParse(parts[1].Trim(), out int parsedPort) && parsedPort > 0)
+            {
+                port = parsedPort;
+            }
+        }
+
+        if (!IPAddress.TryParse(ip, out _))
+        {
+            CastStatusMessage = "Zadejte platnou IPv4 adresu (např. 192.168.1.50).";
+            return;
+        }
+
+        var manualDevice = new CastDeviceModel
+        {
+            Id = $"manual-{ip}:{port}",
+            FriendlyName = $"Cast ({ip})",
+            ModelName = "Ruční připojení",
+            IpAddress = ip,
+            Port = port,
+            HasVideoOut = GetSelectedCastMode() != CastTransportMode.DefaultAudioReceiver,
+            HasAudioOut = true,
+            IsManual = true
+        };
+
+        if (!CastDevices.Any(d => d.IpAddress == ip))
+        {
+            CastDevices.Add(manualDevice);
+            HasCastDevices = true;
+        }
+
+        await ConnectCastDeviceAsync(manualDevice);
+    }
+
+    [RelayCommand]
+    public async Task ConnectCastDeviceAsync(CastDeviceModel? device)
+    {
+        if (device == null) return;
+
+        MainThread.BeginInvokeOnMainThread(() =>
+        {
+            IsCastScanning = true;
+            CastStatusMessage = $"Připojuji se k {device.FriendlyName}...";
+            StatusMessage = $"Připojuji Google Cast: {device.FriendlyName}...";
+        });
+
+        try
+        {
+            double handoffPosition = PositionSeconds;
+            bool wasPlayingLocally = IsPlaying && CurrentSong != null;
+            if (wasPlayingLocally)
+            {
+                _audioService.Pause();
+            }
+
+            bool ok = await _castService.ConnectAsync(device, GetSelectedCastMode());
+            if (!ok)
+            {
+                MainThread.BeginInvokeOnMainThread(() =>
+                {
+                    CastStatusMessage = $"Nepodařilo se připojit k {device.FriendlyName} ({device.IpAddress}:{device.Port}).";
+                    StatusMessage = CastStatusMessage;
+                });
+                return;
+            }
+
+            MainThread.BeginInvokeOnMainThread(() =>
+            {
+                IsCasting = true;
+                ConnectedCastDeviceName = device.FriendlyName;
+                string modeLabel = _castService.CurrentState.ActiveTransportLabel
+                    ?? (_castService.IsUsingDlna ? "DLNA Audio" : (_castService.IsUsingYouTubeMdx ? "YouTube Lounge" : "Audio Cast"));
+                CastStatusMessage = $"Připojeno k {device.FriendlyName} ({modeLabel})";
+                StatusMessage = $"📺 Připojeno: {device.FriendlyName} ({modeLabel})";
+            });
+
+            // Okamžitě předat aktuální skladbu (a frontu) na Cast zařízení
+            if (CurrentSong != null)
+            {
+                await PlayQueueCurrentSongAsync(seekToSeconds: handoffPosition);
+            }
+        }
+        catch (Exception ex)
+        {
+            MainThread.BeginInvokeOnMainThread(() =>
+            {
+                CastStatusMessage = $"Chyba připojení ke Cast: {ex.Message}";
+                StatusMessage = CastStatusMessage;
+            });
+        }
+        finally
+        {
+            MainThread.BeginInvokeOnMainThread(() => IsCastScanning = false);
+        }
+    }
+
+    [RelayCommand]
+    public async Task DisconnectCastAsync()
+    {
+        double resumeAt = PositionSeconds;
+        bool wasPlaying = IsPlaying;
+        await _castService.DisconnectAsync();
+
+        MainThread.BeginInvokeOnMainThread(() =>
+        {
+            IsCasting = false;
+            ConnectedCastDeviceName = null;
+            CastStatusMessage = "Odpojeno od Google Cast.";
+            StatusMessage = "Google Cast odpojeno – přehrávání zpět na PC.";
+        });
+
+        if (wasPlaying && CurrentSong != null)
+        {
+            await PlayQueueCurrentSongAsync(seekToSeconds: resumeAt);
+        }
+    }
+
+    private void OnCastPlaybackStateUpdated(CastPlaybackState state)
+    {
+        if (!state.IsConnected) return;
+        MainThread.BeginInvokeOnMainThread(() =>
+        {
+            if (!IsCasting) return;
+            IsPlaying = state.IsPlaying;
+            if (state.CurrentTimeSeconds >= 0)
+            {
+                PositionSeconds = state.CurrentTimeSeconds;
+                PositionText = TimeSpan.FromSeconds(state.CurrentTimeSeconds).ToString(@"m\:ss");
+            }
+            if (state.DurationSeconds > 0)
+            {
+                DurationSeconds = state.DurationSeconds;
+                DurationText = TimeSpan.FromSeconds(state.DurationSeconds).ToString(@"m\:ss");
+            }
+            _telemetryService.OnPositionTick(PositionSeconds, DurationSeconds, IsPlaying);
+            _recapStatsService.OnPlaybackTick(IsPlaying);
+            _audioService.UpdateMediaPlaybackStatus(IsPlaying);
+        });
+    }
+
+    [RelayCommand]
+    public async Task RefreshLoungePairingCodeAsync()
+    {
+        LoungeStatusText = "Generuji nový párovací kód TV...";
+        var code = await _loungeReceiver.RefreshPairingCodeAsync();
+        SyncLoungeStateToUi();
+        if (!string.IsNullOrWhiteSpace(code))
+        {
+            MainThread.BeginInvokeOnMainThread(() =>
+            {
+                StatusMessage = $"Nový párovací kód TV: {code}";
+            });
+        }
+    }
+
+    private void SyncLoungeStateToUi()
+    {
+        MainThread.BeginInvokeOnMainThread(() =>
+        {
+            LoungePairingCode = _loungeReceiver.PairingCode;
+            LoungeStatusText = _loungeReceiver.StatusText;
+        });
+    }
+
+    private async Task HandleLoungeRemoteCommandAsync(LoungeRemoteCommand cmd)
+    {
+        try
+        {
+            switch (cmd.Type)
+            {
+                case LoungeCommandType.SetPlaylist:
+                    {
+                        var ids = cmd.VideoIds.Count > 0
+                            ? cmd.VideoIds
+                            : (!string.IsNullOrWhiteSpace(cmd.VideoId) ? new List<string> { cmd.VideoId } : new List<string>());
+                        if (ids.Count == 0) return;
+
+                        string targetId = !string.IsNullOrWhiteSpace(cmd.VideoId)
+                            ? cmd.VideoId
+                            : ids[Math.Clamp(cmd.CurrentIndex, 0, ids.Count - 1)];
+
+                        var primarySong = await _ytService.GetSongMetadataAsync(targetId);
+
+                        var queueSongs = new List<SongModel>();
+                        foreach (var id in ids.Take(40))
+                        {
+                            if (id == targetId)
+                            {
+                                queueSongs.Add(primarySong);
+                            }
+                            else
+                            {
+                                queueSongs.Add(new SongModel
+                                {
+                                    VideoId = id,
+                                    Title = $"Skladba ({id})",
+                                    Artist = "YouTube Music",
+                                    ThumbnailUrl = $"https://i.ytimg.com/vi/{id}/hqdefault.jpg"
+                                });
+                            }
+                        }
+
+                        int startIdx = queueSongs.FindIndex(s => s.VideoId == targetId);
+                        if (startIdx < 0) startIdx = 0;
+
+                        await MainThread.InvokeOnMainThreadAsync(() =>
+                        {
+                            PlaybackQueue.Clear();
+                            _originalQueue.Clear();
+                            foreach (var s in queueSongs)
+                            {
+                                PlaybackQueue.Add(s);
+                                _originalQueue.Add(s);
+                            }
+                            CurrentQueueIndex = startIdx;
+                            IsShuffle = false;
+                            StatusMessage = $"📱 Spuštěno z telefonu: {primarySong.Title}";
+                        });
+
+                        await PlayQueueCurrentSongAsync(seekToSeconds: cmd.SeekSeconds);
+
+                        // Na pozadí doplnit reálné názvy pro ostatní skladby z fronty odeslané z telefonu
+                        _ = Task.Run(async () =>
+                        {
+                            foreach (var qSong in queueSongs.Where(s => s.VideoId != targetId).Take(12))
+                            {
+                                try
+                                {
+                                    var meta = await _ytService.GetSongMetadataAsync(qSong.VideoId);
+                                    MainThread.BeginInvokeOnMainThread(() =>
+                                    {
+                                        int idx = PlaybackQueue.IndexOf(qSong);
+                                        if (idx >= 0)
+                                        {
+                                            PlaybackQueue[idx] = meta;
+                                        }
+                                    });
+                                }
+                                catch { }
+                            }
+                        });
+                    }
+                    break;
+
+                case LoungeCommandType.Play:
+                    MainThread.BeginInvokeOnMainThread(() => { if (!IsPlaying && CurrentSong != null) _ = PlayPauseAsync(); });
+                    break;
+
+                case LoungeCommandType.Pause:
+                    MainThread.BeginInvokeOnMainThread(() => { if (IsPlaying) _ = PlayPauseAsync(); });
+                    break;
+
+                case LoungeCommandType.Stop:
+                    MainThread.BeginInvokeOnMainThread(() =>
+                    {
+                        if (IsCasting) _ = DisconnectCastAsync();
+                        else _audioService.Stop();
+                        IsPlaying = false;
+                    });
+                    break;
+
+                case LoungeCommandType.Next:
+                    MainThread.BeginInvokeOnMainThread(() => _ = PlayNextSongAsync());
+                    break;
+
+                case LoungeCommandType.Previous:
+                    MainThread.BeginInvokeOnMainThread(() => _ = PlayPreviousSongAsync());
+                    break;
+
+                case LoungeCommandType.SeekTo:
+                    MainThread.BeginInvokeOnMainThread(() => SeekTo(TimeSpan.FromSeconds(cmd.SeekSeconds)));
+                    break;
+
+                case LoungeCommandType.SetVolume:
+                    MainThread.BeginInvokeOnMainThread(() => Volume = Math.Clamp(cmd.VolumePercent / 100.0, 0.0, 1.0));
+                    break;
+
+                case LoungeCommandType.AddVideo:
+                    if (!string.IsNullOrWhiteSpace(cmd.VideoId))
+                    {
+                        var added = await _ytService.GetSongMetadataAsync(cmd.VideoId);
+                        MainThread.BeginInvokeOnMainThread(() => AddToQueue(added));
+                    }
+                    break;
+
+                case LoungeCommandType.RemoveVideo:
+                    if (!string.IsNullOrWhiteSpace(cmd.VideoId))
+                    {
+                        MainThread.BeginInvokeOnMainThread(() =>
+                        {
+                            var found = PlaybackQueue.FirstOrDefault(s => s.VideoId == cmd.VideoId);
+                            if (found != null) RemoveFromQueue(found);
+                        });
+                    }
+                    break;
+
+                case LoungeCommandType.ClearPlaylist:
+                    MainThread.BeginInvokeOnMainThread(ClearQueue);
+                    break;
+
+                case LoungeCommandType.GetNowPlaying:
+                    _loungeReceiver.UpdateLocalState(CurrentSong, IsPlaying, PositionSeconds, DurationSeconds, (int)(Volume * 100), pushImmediately: true);
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            VmLog($"[LoungeReceiver Cmd] Chyba: {ex.Message}");
+        }
+    }
+
+    #endregion
 
     [RelayCommand]
     private void ToggleShuffle()
@@ -2185,12 +3123,14 @@ public partial class MainViewModel : ObservableObject
         {
             RemoveShuffle();
         }
+        _audioService.UpdateMediaModes(IsShuffle, RepeatMode);
     }
 
     [RelayCommand]
     private void ToggleRepeat()
     {
         RepeatMode = (RepeatMode + 1) % 3;
+        _audioService.UpdateMediaModes(IsShuffle, RepeatMode);
     }
 
     [RelayCommand]
@@ -2301,83 +3241,471 @@ public partial class MainViewModel : ObservableObject
         }
     }
 
+    private void PersistUpdatedCookies(List<Cookie> cookies)
+    {
+        if (cookies == null || cookies.Count == 0) return;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var dtos = cookies.Select(c => new CookieDto
+                {
+                    Name = c.Name,
+                    Value = c.Value,
+                    Domain = c.Domain,
+                    Path = c.Path
+                }).ToList();
+                var json = System.Text.Json.JsonSerializer.Serialize(dtos);
+                await SecureStorage.Default.SetAsync("ytm_cookies", json);
+            }
+            catch { }
+        });
+    }
+
+    public async Task<bool> TrySilentRefreshSessionAsync(bool force = false)
+    {
+        try
+        {
+            var refresh = await _webViewAuthService.RefreshCookiesAsync(navigateToRefresh: true, force: force);
+            if (refresh != null && WebViewAuthService.HasValidAuthCookies(refresh.Cookies))
+            {
+                if (!string.IsNullOrWhiteSpace(refresh.ClientVersion))
+                {
+                    _ytService.SetClientVersion(refresh.ClientVersion);
+                    Preferences.Default.Set("ytm_client_version", refresh.ClientVersion);
+                }
+
+                PersistUpdatedCookies(refresh.Cookies);
+                _ytService.InitializeClient(refresh.Cookies);
+                _lastSessionCheckUtc = DateTime.UtcNow;
+
+                MainThread.BeginInvokeOnMainThread(() =>
+                {
+                    IsLoggedIn = true;
+                    UserProfile.LastSyncedAt = DateTime.Now;
+                    UserProfile.SessionStatusText = "Přihlášení aktivní • Automaticky obnoveno";
+                });
+                VmLog("[Auth] Tichá obnova cookies z WebView2 úspěšná.");
+                return true;
+            }
+        }
+        catch (Exception ex)
+        {
+            VmLog($"[Auth] Tichá obnova cookies selhala: {ex.Message}");
+        }
+        return false;
+    }
+
+    [RelayCommand]
+    public async Task RefreshSessionManuallyAsync()
+    {
+        MainThread.BeginInvokeOnMainThread(() =>
+        {
+            IsProfileLoading = true;
+            StatusMessage = "Obnovuji přihlášení k YouTube Music...";
+        });
+
+        try
+        {
+            bool ok = await TrySilentRefreshSessionAsync(force: true);
+            await LoadUserProfileAsync();
+            if (ok)
+            {
+                _ = Task.Run(LoadLibraryAsync);
+                _ = Task.Run(LoadHomeRecommendationsAsync);
+                MainThread.BeginInvokeOnMainThread(() =>
+                {
+                    StatusMessage = "Přihlášení bylo úspěšně obnoveno.";
+                });
+            }
+            else
+            {
+                MainThread.BeginInvokeOnMainThread(() =>
+                {
+                    StatusMessage = "Obnova cookies neuspěla – případně se přihlaste znovu.";
+                });
+            }
+        }
+        finally
+        {
+            MainThread.BeginInvokeOnMainThread(() => IsProfileLoading = false);
+        }
+    }
+
+    public async Task OnWindowResumedAsync()
+    {
+        if (!IsLoggedIn) return;
+        if ((DateTime.UtcNow - _lastSessionCheckUtc) < TimeSpan.FromMinutes(10)) return;
+
+        _lastSessionCheckUtc = DateTime.UtcNow;
+        await Task.Run(async () =>
+        {
+            try
+            {
+                var profile = await _ytService.GetAccountProfileFullAsync();
+                if (profile != null && !string.IsNullOrWhiteSpace(profile.Name))
+                {
+                    ApplyAccountProfileToUi(profile);
+                }
+                else
+                {
+                    bool refreshed = await TrySilentRefreshSessionAsync(force: false);
+                    if (refreshed)
+                    {
+                        var retryProfile = await _ytService.GetAccountProfileFullAsync();
+                        if (retryProfile != null) ApplyAccountProfileToUi(retryProfile);
+                    }
+                }
+                await CheckCrossDeviceResumeAsync();
+            }
+            catch { }
+        });
+    }
+
+    private void ApplyAccountProfileToUi(AccountProfileResult profile)
+    {
+        MainThread.BeginInvokeOnMainThread(() =>
+        {
+            if (!string.IsNullOrWhiteSpace(profile.Name))
+            {
+                UserProfileName = profile.Name;
+                UserProfile.Name = profile.Name;
+            }
+            if (!string.IsNullOrWhiteSpace(profile.AvatarUrl))
+            {
+                UserAvatarUrl = profile.AvatarUrl;
+                UserProfile.AvatarUrl = profile.AvatarUrl;
+            }
+            if (!string.IsNullOrWhiteSpace(profile.Handle))
+            {
+                UserProfile.Handle = profile.Handle;
+            }
+            if (!string.IsNullOrWhiteSpace(profile.Email))
+            {
+                UserProfile.Email = profile.Email;
+            }
+            if (!string.IsNullOrWhiteSpace(profile.ChannelId))
+            {
+                UserProfile.ChannelId = profile.ChannelId;
+            }
+            if (!string.IsNullOrWhiteSpace(profile.RecapBrowseId))
+            {
+                UserProfile.RecapBrowseId = profile.RecapBrowseId;
+            }
+            UserProfile.LastSyncedAt = DateTime.Now;
+            UserProfile.SessionStatusText = "Přihlášení aktivní • Trvalá relace";
+        });
+    }
+
+    private void UpdateGoogleTelemetryStatusText()
+    {
+        if (!IsGoogleTelemetryEnabled)
+        {
+            GoogleTelemetryStatusText = "Google Recap & Historie: Pozastaveno";
+            return;
+        }
+
+        int pings = _telemetryService?.SuccessfulPingsCount ?? 0;
+        GoogleTelemetryStatusText = pings > 0
+            ? $"Google Recap & Historie: Aktivní • {pings} synchronizací"
+            : "Google Recap & Historie: Aktivní (počítá minuty)";
+    }
+
+    [RelayCommand]
+    public void SelectRecapPeriod(string period)
+    {
+        if (string.IsNullOrWhiteSpace(period)) return;
+        SelectedRecapPeriod = period;
+        RefreshLocalRecap();
+    }
+
+    public void RefreshLocalRecap()
+    {
+        try
+        {
+            var period = SelectedRecapPeriod switch
+            {
+                "Week" => RecapPeriod.Week,
+                "Year" => RecapPeriod.Year,
+                "AllTime" => RecapPeriod.AllTime,
+                _ => RecapPeriod.Month
+            };
+
+            var summary = _recapStatsService.ComputeSummary(period);
+
+            void Apply()
+            {
+                LocalRecap = summary;
+                HasLocalRecapData = summary.HasData;
+
+                RecapTopArtists.Clear();
+                foreach (var a in summary.TopArtists) RecapTopArtists.Add(a);
+                HasRecapTopArtists = RecapTopArtists.Count > 0;
+
+                RecapTopSongs.Clear();
+                foreach (var s in summary.TopSongs) RecapTopSongs.Add(s);
+                HasRecapTopSongs = RecapTopSongs.Count > 0;
+            }
+
+            if (MainThread.IsMainThread) Apply();
+            else MainThread.BeginInvokeOnMainThread(Apply);
+        }
+        catch { }
+    }
+
+    public async Task LoadUserProfileAsync()
+    {
+        RefreshLocalRecap();
+        UpdateGoogleTelemetryStatusText();
+        if (!IsLoggedIn) return;
+
+        MainThread.BeginInvokeOnMainThread(() =>
+        {
+            IsProfileLoading = true;
+            StatusMessage = "Načítám profil uživatele...";
+        });
+
+        try
+        {
+            await _ytService.EnsureInitializedAsync();
+
+            var profile = await _ytService.GetAccountProfileFullAsync();
+            if (profile != null)
+            {
+                ApplyAccountProfileToUi(profile);
+            }
+
+            var historyTask = _ytService.GetAccountHistoryAsync();
+            var libraryPlaylistsTask = LibraryPlaylists.Count > 0
+                ? Task.FromResult(LibraryPlaylists.ToList())
+                : _ytService.GetLibraryPlaylistsAsync();
+            var channelPlaylistsTask = !string.IsNullOrWhiteSpace(profile?.ChannelId)
+                ? _ytService.GetUserChannelPlaylistsAsync(profile!.ChannelId!)
+                : Task.FromResult(new List<PlaylistModel>());
+            var recapTask = _ytService.GetRecapPlaylistsAsync(profile?.RecapBrowseId);
+
+            await Task.WhenAll(historyTask, libraryPlaylistsTask, channelPlaylistsTask, recapTask);
+
+            var history = await historyTask;
+            var libPlaylists = await libraryPlaylistsTask;
+            var chPlaylists = await channelPlaylistsTask;
+            var recapPlaylists = await recapTask;
+
+            // Sloučit vlastní playlisty (kanál + upravitelné z knihovny)
+            var mergedUserPlaylists = new List<PlaylistModel>();
+            var seenPl = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var p in chPlaylists.Concat(libPlaylists.Where(x => x.CanEdit || _ytService.IsUserCreator(x.Creator))))
+            {
+                if (!string.IsNullOrEmpty(p.Id) && seenPl.Add(p.Id))
+                {
+                    mergedUserPlaylists.Add(p);
+                }
+            }
+            if (mergedUserPlaylists.Count == 0)
+            {
+                mergedUserPlaylists.AddRange(libPlaylists.Take(12));
+            }
+
+            // Sloučit Google Recap playlisty (z Recap browseId + z knihovny obsahující "Recap" / "Přehled")
+            var mergedRecaps = new List<PlaylistModel>();
+            var seenRecap = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var r in recapPlaylists.Concat(libPlaylists.Where(p =>
+                p.Title.Contains("Recap", StringComparison.OrdinalIgnoreCase) ||
+                p.Title.Contains("Přehled", StringComparison.OrdinalIgnoreCase))))
+            {
+                if (!string.IsNullOrEmpty(r.Id) && seenRecap.Add(r.Id))
+                {
+                    mergedRecaps.Add(r);
+                }
+            }
+
+            MainThread.BeginInvokeOnMainThread(() =>
+            {
+                UserProfile.RecentHistory.Clear();
+                foreach (var h in history.Take(25)) UserProfile.RecentHistory.Add(h);
+                HasProfileHistory = UserProfile.RecentHistory.Count > 0;
+
+                UserProfile.UserPlaylists.Clear();
+                foreach (var up in mergedUserPlaylists) UserProfile.UserPlaylists.Add(up);
+                HasProfilePlaylists = UserProfile.UserPlaylists.Count > 0;
+
+                UserProfile.RecapPlaylists.Clear();
+                foreach (var rp in mergedRecaps) UserProfile.RecapPlaylists.Add(rp);
+                HasProfileRecapPlaylists = UserProfile.RecapPlaylists.Count > 0;
+
+                StatusMessage = $"Profil načten ({UserProfile.Name})";
+            });
+        }
+        catch (Exception ex)
+        {
+            MainThread.BeginInvokeOnMainThread(() =>
+            {
+                StatusMessage = $"Chyba při načítání profilu: {ex.Message}";
+            });
+        }
+        finally
+        {
+            MainThread.BeginInvokeOnMainThread(() => IsProfileLoading = false);
+        }
+    }
+
     [RelayCommand]
     private async Task LogoutAsync()
     {
         _audioService.Stop();
 
         SecureStorage.Default.Remove("ytm_cookies");
+        Preferences.Default.Set<string?>("ytm_client_version", null);
         _ytService.InitializeClient(null);
-        IsLoggedIn = false;
-        UserProfileName = "Nepřihlášen";
-        LibrarySongs.Clear();
-        LibraryPlaylists.Clear();
-        EditablePlaylists.Clear();
-        CurrentPlaylist = null;
-        CurrentPlaylistSongs.Clear();
-        LibraryAlbums.Clear();
-        LibraryArtists.Clear();
-        PlaybackQueue.Clear();
-        CurrentSong = null;
-        IsPlaying = false;
 
-        StatusMessage = "Uživatel byl odhlášen.";
-        CurrentView = "Home";
+        // Smazat cookies i v trvalém WebView2 profilu, aby přepnutí účtu nezapamatovalo starý účet
+        try { await _webViewAuthService.ClearWebViewCookiesAsync(); } catch { }
+
+        MainThread.BeginInvokeOnMainThread(() =>
+        {
+            IsLoggedIn = false;
+            UserProfileName = "Nepřihlášen";
+            UserAvatarUrl = null;
+            UserProfile = new UserProfileModel();
+            HasProfileHistory = false;
+            HasProfilePlaylists = false;
+            HasProfileRecapPlaylists = false;
+            LibrarySongs.Clear();
+            LibraryPlaylists.Clear();
+            EditablePlaylists.Clear();
+            CurrentPlaylist = null;
+            CurrentPlaylistSongs.Clear();
+            LibraryAlbums.Clear();
+            LibraryArtists.Clear();
+            PlaybackQueue.Clear();
+            CurrentSong = null;
+            IsPlaying = false;
+
+            StatusMessage = "Uživatel byl odhlášen.";
+            CurrentView = "Home";
+        });
     }
 
     public async Task LoadSavedSessionAsync()
     {
         try
         {
+            List<Cookie>? cookies = null;
+
             var json = await SecureStorage.Default.GetAsync("ytm_cookies");
             if (!string.IsNullOrEmpty(json))
             {
                 var dtos = System.Text.Json.JsonSerializer.Deserialize<List<CookieDto>>(json);
                 if (dtos != null && dtos.Count > 0)
                 {
-                    var cookies = dtos.Select(d => new Cookie(d.Name, d.Value, d.Path, d.Domain)).ToList();
-                    _ytService.InitializeClient(cookies);
-                    IsLoggedIn = true;
-                    UserProfileName = "Můj účet";
-                    StatusMessage = "Relace obnovena.";
-
-                    // Spustit domovskou stránku, knihovnu i synchronizaci relace paralelně
-                    _ = Task.Run(LoadHomeRecommendationsAsync);
-                    _ = Task.Run(LoadLibraryAsync);
-                    _ = Task.Run(CheckCrossDeviceResumeAsync);
-                    return;
+                    cookies = dtos.Select(d => new Cookie(d.Name, d.Value, string.IsNullOrEmpty(d.Path) ? "/" : d.Path, string.IsNullOrEmpty(d.Domain) ? ".youtube.com" : d.Domain)).ToList();
                 }
+            }
+
+            // Pokud settings.json cookies neobsahuje, zkusíme tiše přečíst trvalý WebView2 profil
+            if (!WebViewAuthService.HasValidAuthCookies(cookies))
+            {
+                await Task.Delay(500); // Počkat na připojení AuthWebViewHost v MainView.Loaded
+                var wvResult = await _webViewAuthService.RefreshCookiesAsync(navigateToRefresh: false);
+                if (wvResult != null && WebViewAuthService.HasValidAuthCookies(wvResult.Cookies))
+                {
+                    cookies = wvResult.Cookies;
+                    PersistUpdatedCookies(cookies);
+                }
+            }
+
+            if (WebViewAuthService.HasValidAuthCookies(cookies))
+            {
+                _ytService.InitializeClient(cookies);
+                _lastSessionCheckUtc = DateTime.UtcNow;
+
+                MainThread.BeginInvokeOnMainThread(() =>
+                {
+                    IsLoggedIn = true;
+                    if (string.IsNullOrWhiteSpace(UserProfileName) || UserProfileName == "Nepřihlášen")
+                    {
+                        UserProfileName = "Můj účet";
+                    }
+                    StatusMessage = "Relace obnovena.";
+                });
+
+                // Ověřit živou relaci proti Google účtu; pokud cookies mezitím vypršely/rotovaly, tiše je obnovit z WebView2
+                var profile = await _ytService.GetAccountProfileFullAsync();
+                if (profile != null && !string.IsNullOrWhiteSpace(profile.Name))
+                {
+                    ApplyAccountProfileToUi(profile);
+                }
+                else
+                {
+                    VmLog("[Auth] Uložené cookies nevrátily profil – spouštím tichou obnovu přes WebView2...");
+                    await Task.Delay(400);
+                    bool refreshed = await TrySilentRefreshSessionAsync(force: true);
+                    if (refreshed)
+                    {
+                        var retryProfile = await _ytService.GetAccountProfileFullAsync();
+                        if (retryProfile != null) ApplyAccountProfileToUi(retryProfile);
+                    }
+                }
+
+                // Spustit domovskou stránku, knihovnu i synchronizaci relace paralelně s čerstvou relací
+                _ = Task.Run(LoadHomeRecommendationsAsync);
+                _ = Task.Run(LoadLibraryAsync);
+                _ = Task.Run(CheckCrossDeviceResumeAsync);
+                return;
             }
         }
         catch (Exception ex)
         {
-            StatusMessage = $"Nepodařilo se načíst relaci: {ex.Message}";
+            VmLog($"[Auth] Chyba při načítání relace: {ex.Message}");
+            MainThread.BeginInvokeOnMainThread(() =>
+            {
+                StatusMessage = $"Nepodařilo se načíst relaci: {ex.Message}";
+            });
         }
 
         // Pokud není přihlášen, načteme alespoň domovskou obrazovku
         _ = Task.Run(LoadHomeRecommendationsAsync);
     }
 
-    public async Task SaveSessionAsync(List<Cookie> cookies)
+    public async Task SaveSessionAsync(List<Cookie> cookies, string? clientVersion = null)
     {
         try
         {
+            if (!string.IsNullOrWhiteSpace(clientVersion))
+            {
+                _ytService.SetClientVersion(clientVersion);
+                Preferences.Default.Set("ytm_client_version", clientVersion);
+            }
+
             var dtos = cookies.Select(c => new CookieDto { Name = c.Name, Value = c.Value, Domain = c.Domain, Path = c.Path }).ToList();
             var json = System.Text.Json.JsonSerializer.Serialize(dtos);
             await SecureStorage.Default.SetAsync("ytm_cookies", json);
-            
+
             _ytService.InitializeClient(cookies);
-            IsLoggedIn = true;
-            UserProfileName = "Můj účet";
-            StatusMessage = "Přihlášení uloženo!";
-            
+            _lastSessionCheckUtc = DateTime.UtcNow;
+
+            MainThread.BeginInvokeOnMainThread(() =>
+            {
+                IsLoggedIn = true;
+                UserProfileName = "Můj účet";
+                StatusMessage = "Přihlášení uloženo!";
+            });
+
+            _ = Task.Run(async () =>
+            {
+                var profile = await _ytService.GetAccountProfileFullAsync();
+                if (profile != null) ApplyAccountProfileToUi(profile);
+            });
             _ = Task.Run(LoadHomeRecommendationsAsync);
             _ = Task.Run(LoadLibraryAsync);
             _ = Task.Run(CheckCrossDeviceResumeAsync);
         }
         catch (Exception ex)
         {
-            StatusMessage = $"Chyba při ukládání přihlášení: {ex.Message}";
+            MainThread.BeginInvokeOnMainThread(() =>
+            {
+                StatusMessage = $"Chyba při ukládání přihlášení: {ex.Message}";
+            });
         }
     }
 
@@ -2484,6 +3812,11 @@ public partial class MainViewModel : ObservableObject
 
     public async Task CheckCrossDeviceResumeAsync()
     {
+        await CheckCrossDeviceResumeAsync(ignoreDismissed: false);
+    }
+
+    public async Task CheckCrossDeviceResumeAsync(bool ignoreDismissed)
+    {
         try
         {
             if (!IsLoggedIn) return;
@@ -2494,8 +3827,10 @@ public partial class MainViewModel : ObservableObject
             var latest = history[0];
             if (latest == null || string.IsNullOrWhiteSpace(latest.VideoId)) return;
 
-            // Pokud aktuálně přehrávaná nebo obnovená skladba je přesně tato, nenabízet
+            // Pokud aktuálně přehrávaná skladba nebo naposledy hlášená z Melodia je přesně tato, nenabízet
             if (CurrentSong != null && CurrentSong.VideoId == latest.VideoId) return;
+            if (!ignoreDismissed && !string.IsNullOrEmpty(_lastMelodiumReportedVideoId) && _lastMelodiumReportedVideoId == latest.VideoId) return;
+            if (!ignoreDismissed && !string.IsNullOrEmpty(_dismissedCrossDeviceVideoId) && _dismissedCrossDeviceVideoId == latest.VideoId) return;
 
             MainThread.BeginInvokeOnMainThread(() =>
             {
@@ -2512,18 +3847,45 @@ public partial class MainViewModel : ObservableObject
     }
 
     [RelayCommand]
+    public async Task CheckCrossDeviceManuallyAsync()
+    {
+        if (!IsLoggedIn) return;
+        MainThread.BeginInvokeOnMainThread(() => StatusMessage = "Kontroluji přehrávání z ostatních zařízení...");
+        var prev = CrossDeviceResumeSong?.VideoId;
+        await CheckCrossDeviceResumeAsync(ignoreDismissed: true);
+        MainThread.BeginInvokeOnMainThread(() =>
+        {
+            if (HasCrossDeviceResumeSong && CrossDeviceResumeSong != null)
+            {
+                StatusMessage = $"Nalezena skladba z jiného zařízení: {CrossDeviceResumeSong.Title}";
+            }
+            else
+            {
+                StatusMessage = "Vše je synchronizováno – na jiném zařízení nebyla zjištěna novější skladba.";
+            }
+        });
+    }
+
+    [RelayCommand]
     public async Task ResumeCrossDeviceSongAsync()
     {
         if (CrossDeviceResumeSong == null) return;
         var song = CrossDeviceResumeSong;
         HasCrossDeviceResumeSong = false;
+        _dismissedCrossDeviceVideoId = song.VideoId;
         _isRestoredSessionPending = false;
         await PlaySongAsync(song);
+        // Okamžitě dotáhnout související frontu z YouTube Music, aby poslech plynule pokračoval
+        EnsureInfiniteQueue(song.VideoId);
     }
 
     [RelayCommand]
     public void DismissCrossDeviceResume()
     {
+        if (CrossDeviceResumeSong != null)
+        {
+            _dismissedCrossDeviceVideoId = CrossDeviceResumeSong.VideoId;
+        }
         HasCrossDeviceResumeSong = false;
     }
 
@@ -2596,6 +3958,75 @@ public partial class MainViewModel : ObservableObject
         catch (Exception ex)
         {
             StatusMessage = $"Chyba při stahování doporučení: {ex.Message}";
+        }
+    }
+
+    [RelayCommand]
+    public async Task RefreshHomeAsync()
+    {
+        if (IsBusy) return;
+
+        MainThread.BeginInvokeOnMainThread(() =>
+        {
+            IsBusy = true;
+            StatusMessage = "Obnovuji domovskou obrazovku...";
+        });
+
+        try
+        {
+            // Reset aktivních filtrů nálady na výchozí zobrazení
+            foreach (var mf in MoodFilters)
+            {
+                mf.IsSelected = false;
+            }
+
+            await LoadHomeRecommendationsAsync();
+            await CheckCrossDeviceResumeAsync();
+
+            MainThread.BeginInvokeOnMainThread(() =>
+            {
+                StatusMessage = "Domovská obrazovka byla obnovena 🎶";
+            });
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = $"Chyba při obnovení domovské obrazovky: {ex.Message}";
+        }
+        finally
+        {
+            MainThread.BeginInvokeOnMainThread(() =>
+            {
+                IsBusy = false;
+            });
+        }
+    }
+
+    [RelayCommand]
+    public async Task RefreshCurrentViewAsync()
+    {
+        if (CurrentView == "Library")
+        {
+            await RefreshLibraryAsync();
+        }
+        else if (CurrentView == "Explore")
+        {
+            await LoadExploreDataAsync();
+        }
+        else if (CurrentView == "Profile")
+        {
+            await LoadUserProfileAsync();
+        }
+        else if (CurrentView == "Artist" && CurrentArtist != null)
+        {
+            await OpenArtistAsync(new ArtistModel { Id = CurrentArtist.Id, Name = CurrentArtist.Name });
+        }
+        else if (CurrentView == "Playlist" && CurrentPlaylist != null)
+        {
+            await OpenPlaylistAsync(CurrentPlaylist);
+        }
+        else
+        {
+            await RefreshHomeAsync();
         }
     }
 
@@ -2752,13 +4183,10 @@ public partial class MainViewModel : ObservableObject
             {
                 try
                 {
-                    var profile = await _ytService.GetAccountProfileAsync();
-                    if (!string.IsNullOrEmpty(profile.Name))
+                    var profile = await _ytService.GetAccountProfileFullAsync();
+                    if (profile != null && !string.IsNullOrEmpty(profile.Name))
                     {
-                        MainThread.BeginInvokeOnMainThread(() =>
-                        {
-                            UserProfileName = profile.Name;
-                        });
+                        ApplyAccountProfileToUi(profile);
                     }
                 }
                 catch { }

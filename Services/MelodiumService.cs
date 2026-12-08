@@ -21,20 +21,59 @@ namespace Melodium.Services
         public List<SongModel> Songs { get; set; } = new();
     }
 
+    public class AccountProfileResult
+    {
+        public string? Name { get; set; }
+        public string? AvatarUrl { get; set; }
+        public string? Handle { get; set; }
+        public string? Email { get; set; }
+        public string? ChannelId { get; set; }
+        public string? RecapBrowseId { get; set; }
+    }
+
     public class MelodiumService
     {
         private YouTubeMusicClient _client;
         private string _visitorData = "";
         private string _poToken = "";
         private bool _isInitialized = false;
-        private IEnumerable<Cookie>? _currentCookies;
+        private readonly object _initLock = new();
+        private readonly object _cookieLock = new();
+        private Dictionary<string, Cookie> _cookieMap = new(StringComparer.Ordinal);
+        private List<Cookie>? _currentCookies;
         private System.Net.Http.HttpClient _httpClient;
         private YoutubeClient _ytExplodeClient;
         private readonly ConcurrentDictionary<string, (string Url, DateTime ExpiresAt)> _streamUrlCache = new();
         private string? _sapisid;
+        private string _clientVersion = $"1.{DateTime.UtcNow:yyyyMMdd}.01.00";
 
         private string? _userChannelName;
         private string? _userChannelHandle;
+        private string? _userChannelId;
+        private string? _userAvatarUrl;
+        private string? _userRecapBrowseId;
+
+        /// <summary>
+        /// Callback vyvolaný při HTTP 401/403 nebo expirované relaci (např. rotace __Secure-1PSIDTS),
+        /// aby aplikace mohla tiše obnovit cookies z WebView2 a automaticky požadavek zopakovat.
+        /// </summary>
+        public Func<Task<bool>>? OnAuthRefreshRequested { get; set; }
+
+        /// <summary>
+        /// Vyvoláno při aktualizaci cookies ze Set-Cookie hlaviček serveru, aby se hned uložily do settings.json.
+        /// </summary>
+        public event Action<List<Cookie>>? CookiesUpdated;
+
+        public bool HasAuthCookies
+        {
+            get
+            {
+                lock (_cookieLock)
+                {
+                    return (_currentCookies != null && _currentCookies.Count > 0) || !string.IsNullOrEmpty(_sapisid);
+                }
+            }
+        }
 
         public MelodiumService()
         {
@@ -42,6 +81,16 @@ namespace Melodium.Services
             // Výchozí inicializace bez cookies
             InitializeClient(null);
         }
+
+        public void SetClientVersion(string? version)
+        {
+            if (!string.IsNullOrWhiteSpace(version) && version.StartsWith("1.", StringComparison.Ordinal))
+            {
+                _clientVersion = version.Trim();
+            }
+        }
+
+        public string GetClientVersion() => _clientVersion;
 
         public void SetUserChannelName(string? name)
         {
@@ -63,6 +112,10 @@ namespace Melodium.Services
 
         public string? GetUserChannelHandle() => _userChannelHandle;
 
+        public string? GetUserChannelId() => _userChannelId;
+        public string? GetUserAvatarUrl() => _userAvatarUrl;
+        public string? GetUserRecapBrowseId() => _userRecapBrowseId;
+
         public object CreateInnertubeContext()
         {
             if (!string.IsNullOrWhiteSpace(_visitorData))
@@ -72,7 +125,7 @@ namespace Melodium.Services
                     client = new
                     {
                         clientName = "WEB_REMIX",
-                        clientVersion = "1.20250101.01.00",
+                        clientVersion = _clientVersion,
                         hl = "cs",
                         gl = "CZ",
                         visitorData = _visitorData
@@ -85,14 +138,113 @@ namespace Melodium.Services
                 client = new
                 {
                     clientName = "WEB_REMIX",
-                    clientVersion = "1.20250101.01.00",
+                    clientVersion = _clientVersion,
                     hl = "cs",
                     gl = "CZ"
                 }
             };
         }
 
-        public async Task<System.Text.Json.Nodes.JsonNode?> PostInnertubeAsync(string endpoint, object body, bool anonymous = false)
+        private string? BuildAuthorizationHeader(List<Cookie>? cookiesSnapshot, string origin = "https://music.youtube.com")
+        {
+            string? sapisid = null;
+            string? sapisid1p = null;
+            string? sapisid3p = null;
+
+            if (cookiesSnapshot != null)
+            {
+                foreach (var c in cookiesSnapshot)
+                {
+                    if (c.Name == "SAPISID") sapisid = c.Value;
+                    else if (c.Name == "__Secure-1PAPISID") sapisid1p = c.Value;
+                    else if (c.Name == "__Secure-3PAPISID") sapisid3p = c.Value;
+                }
+            }
+
+            string? fallback = sapisid ?? sapisid3p ?? sapisid1p ?? _sapisid;
+            if (string.IsNullOrEmpty(fallback)) return null;
+
+            long timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            static string ComputeHash(long ts, string secret, string orig)
+            {
+                string input = $"{ts} {secret} {orig}";
+                using var sha1 = System.Security.Cryptography.SHA1.Create();
+                byte[] hashBytes = sha1.ComputeHash(System.Text.Encoding.UTF8.GetBytes(input));
+                string hash = BitConverter.ToString(hashBytes).Replace("-", "").ToLowerInvariant();
+                return $"{ts}_{hash}";
+            }
+
+            var parts = new List<string>(3);
+            parts.Add($"SAPISIDHASH {ComputeHash(timestamp, sapisid ?? fallback, origin)}");
+            if (!string.IsNullOrEmpty(sapisid1p))
+            {
+                parts.Add($"SAPISID1PHASH {ComputeHash(timestamp, sapisid1p, origin)}");
+            }
+            if (!string.IsNullOrEmpty(sapisid3p))
+            {
+                parts.Add($"SAPISID3PHASH {ComputeHash(timestamp, sapisid3p, origin)}");
+            }
+
+            return string.Join(" ", parts);
+        }
+
+        private void MergeResponseCookies(System.Net.Http.HttpResponseMessage response)
+        {
+            if (!response.Headers.TryGetValues("Set-Cookie", out var setCookieHeaders)) return;
+
+            List<Cookie>? updatedSnapshot = null;
+            lock (_cookieLock)
+            {
+                if (_cookieMap.Count == 0) return;
+
+                bool changed = false;
+                foreach (var header in setCookieHeaders)
+                {
+                    if (string.IsNullOrWhiteSpace(header)) continue;
+                    var firstPart = header.Split(';')[0].Trim();
+                    int eq = firstPart.IndexOf('=');
+                    if (eq <= 0) continue;
+
+                    string name = firstPart.Substring(0, eq).Trim();
+                    string value = firstPart.Substring(eq + 1).Trim();
+                    if (string.IsNullOrEmpty(name)) continue;
+
+                    if (value.Equals("deleted", StringComparison.OrdinalIgnoreCase)) continue;
+
+                    if (!_cookieMap.TryGetValue(name, out var existing) || existing.Value != value)
+                    {
+                        var domain = existing?.Domain ?? ".youtube.com";
+                        var path = existing?.Path ?? "/";
+                        _cookieMap[name] = new Cookie(name, value, path, domain);
+                        changed = true;
+
+                        if (name == "SAPISID") _sapisid = value;
+                        else if (name == "__Secure-3PAPISID" && string.IsNullOrEmpty(_sapisid)) _sapisid = value;
+                        else if (name == "__Secure-1PAPISID" && string.IsNullOrEmpty(_sapisid)) _sapisid = value;
+                    }
+                }
+
+                if (changed)
+                {
+                    _currentCookies = _cookieMap.Values.ToList();
+                    updatedSnapshot = _currentCookies.ToList();
+                }
+            }
+
+            if (updatedSnapshot != null)
+            {
+                try { CookiesUpdated?.Invoke(updatedSnapshot); } catch { }
+            }
+        }
+
+        private static bool IsUnauthenticatedJson(string responseText)
+        {
+            if (string.IsNullOrWhiteSpace(responseText)) return false;
+            return responseText.Contains("\"UNAUTHENTICATED\"", StringComparison.OrdinalIgnoreCase) ||
+                   responseText.Contains("\"status\":\"UNAUTHENTICATED\"", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public async Task<System.Text.Json.Nodes.JsonNode?> PostInnertubeAsync(string endpoint, object body, bool anonymous = false, bool allowAuthRetry = true)
         {
             await EnsureInitializedAsync();
             try
@@ -101,38 +253,35 @@ namespace Melodium.Services
                     ? endpoint 
                     : $"https://music.youtube.com/youtubei/v1/{endpoint}";
 
+                List<Cookie>? cookiesSnapshot = null;
+                if (!anonymous)
+                {
+                    lock (_cookieLock)
+                    {
+                        cookiesSnapshot = _currentCookies?.ToList();
+                    }
+                }
+
                 var request = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Post, url);
-                request.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+                request.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36");
                 request.Headers.TryAddWithoutValidation("Origin", "https://music.youtube.com");
                 request.Headers.TryAddWithoutValidation("Referer", "https://music.youtube.com/");
                 request.Headers.TryAddWithoutValidation("X-YouTube-Client-Name", "67");
-                request.Headers.TryAddWithoutValidation("X-YouTube-Client-Version", "1.20250101.01.00");
+                request.Headers.TryAddWithoutValidation("X-YouTube-Client-Version", _clientVersion);
                 request.Headers.TryAddWithoutValidation("X-Goog-AuthUser", "0");
 
                 if (!anonymous)
                 {
-                    if (_currentCookies != null && _currentCookies.Any())
+                    if (cookiesSnapshot != null && cookiesSnapshot.Count > 0)
                     {
-                        var cookieHeader = string.Join("; ", _currentCookies.Select(c => $"{c.Name}={c.Value}"));
+                        var cookieHeader = string.Join("; ", cookiesSnapshot.Select(c => $"{c.Name}={c.Value}"));
                         request.Headers.TryAddWithoutValidation("Cookie", cookieHeader);
                     }
 
-                    string? sapisidToUse = _sapisid;
-                    if (string.IsNullOrEmpty(sapisidToUse) && _currentCookies != null)
+                    var authHeader = BuildAuthorizationHeader(cookiesSnapshot);
+                    if (!string.IsNullOrEmpty(authHeader))
                     {
-                        sapisidToUse = _currentCookies.FirstOrDefault(c => c.Name == "SAPISID")?.Value
-                                    ?? _currentCookies.FirstOrDefault(c => c.Name == "__Secure-3PAPISID")?.Value
-                                    ?? _currentCookies.FirstOrDefault(c => c.Name == "__Secure-1PAPISID")?.Value;
-                    }
-
-                    if (!string.IsNullOrEmpty(sapisidToUse))
-                    {
-                        long timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-                        string input = $"{timestamp} {sapisidToUse} https://music.youtube.com";
-                        using var sha1 = System.Security.Cryptography.SHA1.Create();
-                        byte[] hashBytes = sha1.ComputeHash(System.Text.Encoding.UTF8.GetBytes(input));
-                        string hash = BitConverter.ToString(hashBytes).Replace("-", "").ToLowerInvariant();
-                        request.Headers.TryAddWithoutValidation("Authorization", $"SAPISIDHASH {timestamp}_{hash}");
+                        request.Headers.TryAddWithoutValidation("Authorization", authHeader);
                     }
                 }
 
@@ -140,7 +289,25 @@ namespace Melodium.Services
                 request.Content = new System.Net.Http.StringContent(json, System.Text.Encoding.UTF8, "application/json");
 
                 var response = await _httpClient.SendAsync(request);
+                MergeResponseCookies(response);
+
                 string responseText = await response.Content.ReadAsStringAsync();
+
+                bool isAuthFailure = !anonymous &&
+                    (response.StatusCode == HttpStatusCode.Unauthorized ||
+                     response.StatusCode == HttpStatusCode.Forbidden ||
+                     IsUnauthenticatedJson(responseText));
+
+                if (isAuthFailure && allowAuthRetry && OnAuthRefreshRequested != null)
+                {
+                    System.Diagnostics.Debug.WriteLine($"[Innertube Auth] HTTP {(int)response.StatusCode} na '{endpoint}' – zkouším tichou obnovu cookies z WebView2...");
+                    bool refreshed = await OnAuthRefreshRequested();
+                    if (refreshed)
+                    {
+                        return await PostInnertubeAsync(endpoint, body, anonymous: false, allowAuthRetry: false);
+                    }
+                }
+
                 if (response.IsSuccessStatusCode)
                 {
                     return System.Text.Json.Nodes.JsonNode.Parse(responseText);
@@ -159,44 +326,327 @@ namespace Melodium.Services
             return null;
         }
 
-        public async Task<(string? Name, string? AvatarUrl, string? ChannelId)> GetAccountProfileAsync()
+        /// <summary>
+        /// Načte základní metadata skladby podle videoId (používá se např. při příjmu příkazu setPlaylist z mobilu přes Lounge Receiver).
+        /// </summary>
+        public async Task<SongModel> GetSongMetadataAsync(string videoId)
+        {
+            var fallback = new SongModel
+            {
+                VideoId = videoId,
+                Title = $"YouTube ({videoId})",
+                Artist = "YouTube Music",
+                ThumbnailUrl = $"https://i.ytimg.com/vi/{videoId}/hqdefault.jpg"
+            };
+
+            if (string.IsNullOrWhiteSpace(videoId)) return fallback;
+
+            try
+            {
+                var body = new
+                {
+                    context = CreateInnertubeContext(),
+                    videoId = videoId,
+                    racyCheckOk = true,
+                    contentCheckOk = true
+                };
+
+                var root = await PostInnertubeAsync("player", body, anonymous: !HasAuthCookies)
+                        ?? await PostInnertubeAsync("player", body, anonymous: true);
+                var details = root?["videoDetails"];
+                if (details != null)
+                {
+                    string title = details["title"]?.ToString() ?? fallback.Title;
+                    string author = details["author"]?.ToString() ?? "YouTube Music";
+                    if (author.EndsWith(" - Topic", StringComparison.OrdinalIgnoreCase))
+                    {
+                        author = author.Substring(0, author.Length - " - Topic".Length).Trim();
+                    }
+                    string? channelId = details["channelId"]?.ToString();
+                    var thumbs = details["thumbnail"]?["thumbnails"]?.AsArray();
+                    string? thumb = thumbs?.LastOrDefault()?["url"]?.ToString() ?? fallback.ThumbnailUrl;
+
+                    string? durText = null;
+                    if (double.TryParse(details["lengthSeconds"]?.ToString(), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out double secs) && secs > 0)
+                    {
+                        durText = TimeSpan.FromSeconds(secs).ToString(@"m\:ss");
+                    }
+
+                    return new SongModel
+                    {
+                        VideoId = videoId,
+                        Title = title,
+                        Artist = author,
+                        ArtistId = channelId,
+                        ThumbnailUrl = thumb,
+                        Duration = durText
+                    };
+                }
+            }
+            catch { }
+
+            return fallback;
+        }
+
+        /// <summary>
+        /// Zavolá autentizovaný Innertube endpoint /youtubei/v1/player a získá URL pro playback a watchtime telemetrii,
+        /// díky kterým Google započítává poslechy do Historie, Continuity a oficiálního YouTube Music Recapu.
+        /// </summary>
+        public async Task<(string? PlaybackUrl, string? WatchtimeUrl, double LengthSeconds)?> GetPlaybackTrackingUrlsAsync(string videoId, string cpn)
+        {
+            if (string.IsNullOrWhiteSpace(videoId) || !HasAuthCookies) return null;
+
+            try
+            {
+                var body = new
+                {
+                    context = CreateInnertubeContext(),
+                    videoId = videoId,
+                    cpn = cpn,
+                    racyCheckOk = true,
+                    contentCheckOk = true
+                };
+
+                var root = await PostInnertubeAsync("player", body, anonymous: false);
+                if (root == null) return null;
+
+                var tracking = root?["playbackTracking"];
+                string? playbackUrl = tracking?["videostatsPlaybackUrl"]?["baseUrl"]?.ToString();
+                string? watchtimeUrl = tracking?["videostatsWatchtimeUrl"]?["baseUrl"]?.ToString();
+
+                double lengthSeconds = 0;
+                var lenStr = root?["videoDetails"]?["lengthSeconds"]?.ToString();
+                if (!string.IsNullOrWhiteSpace(lenStr))
+                {
+                    double.TryParse(lenStr, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out lengthSeconds);
+                }
+
+                if (string.IsNullOrWhiteSpace(playbackUrl) && string.IsNullOrWhiteSpace(watchtimeUrl))
+                {
+                    return null;
+                }
+
+                return (playbackUrl, watchtimeUrl, lengthSeconds);
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[GetPlaybackTrackingUrlsAsync] Chyba pro {videoId}: {ex.Message}");
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Odešle autentizovaný GET požadavek na YouTube telemetrický server (s.youtube.com / music.youtube.com)
+        /// s uživatelskými cookies a SAPISIDHASH autorizací.
+        /// </summary>
+        public async Task<bool> SendAuthenticatedGetAsync(string url, bool allowAuthRetry = true)
+        {
+            await EnsureInitializedAsync();
+            if (string.IsNullOrWhiteSpace(url) || !HasAuthCookies) return false;
+
+            try
+            {
+                List<Cookie>? cookiesSnapshot;
+                lock (_cookieLock)
+                {
+                    cookiesSnapshot = _currentCookies?.ToList();
+                }
+
+                var request = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Get, url);
+                request.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36");
+                request.Headers.TryAddWithoutValidation("Origin", "https://music.youtube.com");
+                request.Headers.TryAddWithoutValidation("Referer", "https://music.youtube.com/");
+
+                if (cookiesSnapshot != null && cookiesSnapshot.Count > 0)
+                {
+                    var cookieHeader = string.Join("; ", cookiesSnapshot.Select(c => $"{c.Name}={c.Value}"));
+                    request.Headers.TryAddWithoutValidation("Cookie", cookieHeader);
+                }
+
+                var authHeader = BuildAuthorizationHeader(cookiesSnapshot);
+                if (!string.IsNullOrEmpty(authHeader))
+                {
+                    request.Headers.TryAddWithoutValidation("Authorization", authHeader);
+                }
+
+                using var response = await _httpClient.SendAsync(request);
+                MergeResponseCookies(response);
+
+                if ((response.StatusCode == HttpStatusCode.Unauthorized || response.StatusCode == HttpStatusCode.Forbidden) &&
+                    allowAuthRetry && OnAuthRefreshRequested != null)
+                {
+                    bool refreshed = await OnAuthRefreshRequested();
+                    if (refreshed)
+                    {
+                        return await SendAuthenticatedGetAsync(url, allowAuthRetry: false);
+                    }
+                }
+
+                return response.IsSuccessStatusCode;
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[SendAuthenticatedGetAsync] Chyba: {ex.Message}");
+                return false;
+            }
+        }
+
+        public async Task<AccountProfileResult?> GetAccountProfileFullAsync()
         {
             try
             {
                 var body = new { context = CreateInnertubeContext() };
                 var root = await PostInnertubeAsync("account/account_menu", body);
+                if (root == null) return null;
+
+                var menuRenderer = root?["actions"]?[0]?["openPopupAction"]?["popup"]?["multiPageMenuRenderer"];
+                var activeHeader = menuRenderer?["header"]?["activeAccountHeaderRenderer"];
+                if (activeHeader == null) return null;
+
+                var nameRuns = activeHeader?["accountName"]?["runs"]?.AsArray();
+                string? name = nameRuns != null
+                    ? string.Join("", nameRuns.Select(r => r?["text"]?.ToString()))
+                    : activeHeader?["accountName"]?["simpleText"]?.ToString();
+
+                var thumbs = activeHeader?["accountPhoto"]?["thumbnails"]?.AsArray();
+                string? avatarUrl = thumbs?.LastOrDefault()?["url"]?.ToString() ?? thumbs?.FirstOrDefault()?["url"]?.ToString();
+
+                var handleRuns = activeHeader?["channelHandle"]?["runs"]?.AsArray();
+                string? handle = handleRuns != null
+                    ? string.Join("", handleRuns.Select(r => r?["text"]?.ToString()))
+                    : activeHeader?["channelHandle"]?["simpleText"]?.ToString();
+
+                var emailRuns = activeHeader?["email"]?["runs"]?.AsArray();
+                string? email = emailRuns != null
+                    ? string.Join("", emailRuns.Select(r => r?["text"]?.ToString()))
+                    : activeHeader?["email"]?["simpleText"]?.ToString();
+
+                string? channelId = null;
+                string? recapBrowseId = null;
+                ExtractAccountMenuEndpoints(menuRenderer?["sections"], ref channelId, ref recapBrowseId);
+
+                if (!string.IsNullOrWhiteSpace(name)) _userChannelName = name;
+                if (!string.IsNullOrWhiteSpace(handle)) _userChannelHandle = handle;
+                if (!string.IsNullOrWhiteSpace(channelId)) _userChannelId = channelId;
+                if (!string.IsNullOrWhiteSpace(avatarUrl)) _userAvatarUrl = avatarUrl;
+                if (!string.IsNullOrWhiteSpace(recapBrowseId)) _userRecapBrowseId = recapBrowseId;
+
+                return new AccountProfileResult
+                {
+                    Name = name,
+                    AvatarUrl = avatarUrl,
+                    Handle = handle,
+                    Email = email,
+                    ChannelId = channelId,
+                    RecapBrowseId = recapBrowseId
+                };
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Chyba při stahování profilu: {ex.Message}");
+                return null;
+            }
+        }
+
+        private static void ExtractAccountMenuEndpoints(System.Text.Json.Nodes.JsonNode? node, ref string? channelId, ref string? recapBrowseId)
+        {
+            if (node == null) return;
+            if (node is System.Text.Json.Nodes.JsonObject obj)
+            {
+                if (obj.ContainsKey("compactLinkRenderer"))
+                {
+                    var link = obj["compactLinkRenderer"];
+                    var titleRuns = link?["title"]?["runs"]?.AsArray();
+                    string title = titleRuns != null
+                        ? string.Join("", titleRuns.Select(r => r?["text"]?.ToString()))
+                        : link?["title"]?["simpleText"]?.ToString() ?? "";
+                    string iconType = link?["icon"]?["iconType"]?.ToString() ?? "";
+                    string? browseId = link?["navigationEndpoint"]?["browseEndpoint"]?["browseId"]?.ToString();
+
+                    if (!string.IsNullOrWhiteSpace(browseId))
+                    {
+                        if (string.IsNullOrEmpty(channelId) && browseId.StartsWith("UC", StringComparison.Ordinal))
+                        {
+                            channelId = browseId;
+                        }
+                        if (string.IsNullOrEmpty(recapBrowseId) &&
+                            (browseId.Contains("recap", StringComparison.OrdinalIgnoreCase) ||
+                             title.Contains("recap", StringComparison.OrdinalIgnoreCase) ||
+                             title.Contains("přehled", StringComparison.OrdinalIgnoreCase) ||
+                             iconType.Contains("RECAP", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            recapBrowseId = browseId;
+                        }
+                    }
+                    return;
+                }
+
+                foreach (var prop in obj)
+                {
+                    ExtractAccountMenuEndpoints(prop.Value, ref channelId, ref recapBrowseId);
+                }
+            }
+            else if (node is System.Text.Json.Nodes.JsonArray arr)
+            {
+                foreach (var item in arr)
+                {
+                    ExtractAccountMenuEndpoints(item, ref channelId, ref recapBrowseId);
+                }
+            }
+        }
+
+        public async Task<(string? Name, string? AvatarUrl, string? ChannelId)> GetAccountProfileAsync()
+        {
+            var profile = await GetAccountProfileFullAsync();
+            if (profile != null)
+            {
+                return (profile.Name, profile.AvatarUrl, profile.ChannelId ?? profile.Handle);
+            }
+            return (null, null, null);
+        }
+
+        public async Task<List<PlaylistModel>> GetUserChannelPlaylistsAsync(string channelId)
+        {
+            var results = new List<PlaylistModel>();
+            if (string.IsNullOrWhiteSpace(channelId)) return results;
+
+            try
+            {
+                var root = await PostInnertubeAsync("browse", new { context = CreateInnertubeContext(), browseId = channelId });
                 if (root != null)
                 {
-                    var activeHeader = root?["actions"]?[0]?["openPopupAction"]?["popup"]?["multiPageMenuRenderer"]?["header"]?["activeAccountHeaderRenderer"];
-                    if (activeHeader != null)
+                    var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    ExtractPlaylistsFromNode(root, results, seen);
+                }
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[GetUserChannelPlaylistsAsync] Chyba: {ex.Message}");
+            }
+            return results;
+        }
+
+        public async Task<List<PlaylistModel>> GetRecapPlaylistsAsync(string? recapBrowseId = null)
+        {
+            var results = new List<PlaylistModel>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                string? targetBrowseId = recapBrowseId ?? _userRecapBrowseId;
+                if (!string.IsNullOrWhiteSpace(targetBrowseId))
+                {
+                    var root = await PostInnertubeAsync("browse", new { context = CreateInnertubeContext(), browseId = targetBrowseId });
+                    if (root != null)
                     {
-                        var nameRuns = activeHeader?["accountName"]?["runs"]?.AsArray();
-                        string? name = nameRuns != null
-                            ? string.Join("", nameRuns.Select(r => r?["text"]?.ToString()))
-                            : activeHeader?["accountName"]?["simpleText"]?.ToString();
-
-                        var thumbs = activeHeader?["accountPhoto"]?["thumbnails"]?.AsArray();
-                        string? avatarUrl = thumbs?.LastOrDefault()?["url"]?.ToString() ?? thumbs?.FirstOrDefault()?["url"]?.ToString();
-
-                        string? channelId = activeHeader?["channelHandle"]?["runs"]?[0]?["text"]?.ToString();
-                        if (!string.IsNullOrWhiteSpace(channelId))
-                        {
-                            _userChannelHandle = channelId;
-                        }
-
-                        if (!string.IsNullOrWhiteSpace(name))
-                        {
-                            _userChannelName = name;
-                            return (name, avatarUrl, channelId);
-                        }
+                        ExtractPlaylistsFromNode(root, results, seen);
                     }
                 }
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"Chyba při stahování profilu: {ex.Message}");
+                System.Diagnostics.Debug.WriteLine($"[GetRecapPlaylistsAsync] Chyba: {ex.Message}");
             }
-            return (null, null, null);
+            return results;
         }
 
         public async Task<List<SongModel>> GetAccountHistoryAsync()
@@ -314,14 +764,25 @@ namespace Melodium.Services
 
         public Task EnsureInitializedAsync()
         {
-            if (_isInitialized) return Task.CompletedTask;
-            _isInitialized = true;
-            InitializeClient(_currentCookies);
+            bool shouldStartPoToken = false;
+            lock (_initLock)
+            {
+                if (_isInitialized) return Task.CompletedTask;
+                _isInitialized = true;
+                if (_httpClient == null)
+                {
+                    InitializeClient(_currentCookies);
+                }
+                if (!_isGeneratingPoToken)
+                {
+                    _isGeneratingPoToken = true;
+                    shouldStartPoToken = true;
+                }
+            }
 
 #if WINDOWS
-            if (!_isGeneratingPoToken)
+            if (shouldStartPoToken)
             {
-                _isGeneratingPoToken = true;
                 _ = Task.Run(async () =>
                 {
                     try 
@@ -331,10 +792,15 @@ namespace Melodium.Services
                         var creator = new YouTubeSessionCreator(config);
                         _visitorData = await creator.VisitorDataAsync();
                         _poToken = await creator.ProofOfOriginTokenAsync(_visitorData);
+                        List<Cookie>? cookiesSnapshot;
+                        lock (_cookieLock)
+                        {
+                            cookiesSnapshot = _currentCookies?.ToList();
+                        }
                         _client = new YouTubeMusicClient(
                             visitorData: _visitorData,
                             poToken: _poToken,
-                            cookies: _currentCookies
+                            cookies: cookiesSnapshot
                         );
                     }
                     catch (Exception ex)
@@ -343,7 +809,10 @@ namespace Melodium.Services
                     }
                     finally
                     {
-                        _isGeneratingPoToken = false;
+                        lock (_initLock)
+                        {
+                            _isGeneratingPoToken = false;
+                        }
                     }
                 });
             }
@@ -353,48 +822,70 @@ namespace Melodium.Services
 
         public void InitializeClient(IEnumerable<Cookie>? cookies)
         {
-            _currentCookies = cookies;
+            List<Cookie>? cookieList = null;
+            lock (_cookieLock)
+            {
+                _cookieMap.Clear();
+                _sapisid = null;
+
+                if (cookies != null)
+                {
+                    foreach (var c in cookies)
+                    {
+                        if (string.IsNullOrEmpty(c.Name)) continue;
+                        _cookieMap[c.Name] = c;
+
+                        if (c.Name == "SAPISID")
+                        {
+                            _sapisid = c.Value;
+                        }
+                        else if (c.Name == "__Secure-3PAPISID" && string.IsNullOrEmpty(_sapisid))
+                        {
+                            _sapisid = c.Value;
+                        }
+                        else if (c.Name == "__Secure-1PAPISID" && string.IsNullOrEmpty(_sapisid))
+                        {
+                            _sapisid = c.Value;
+                        }
+                    }
+                    cookieList = _cookieMap.Values.ToList();
+                }
+
+                _currentCookies = cookieList;
+
+                if (cookieList == null || cookieList.Count == 0)
+                {
+                    _userChannelName = null;
+                    _userChannelHandle = null;
+                    _userChannelId = null;
+                    _userAvatarUrl = null;
+                    _userRecapBrowseId = null;
+                }
+            }
+
             _client = new YouTubeMusicClient(
                 visitorData: _visitorData,
                 poToken: _poToken,
-                cookies: cookies
+                cookies: cookieList
             );
 
             // YoutubeExplode stream extraction should always use a clean anonymous client
             // because passing user account cookies to YouTube player endpoint returns 400 Bad Request.
             _ytExplodeClient = new YoutubeClient();
-            
-            // Set up cookies for raw HttpClient if available
-            var handler = new System.Net.Http.SocketsHttpHandler
-            {
-                UseCookies = false,
-                PooledConnectionLifetime = TimeSpan.FromMinutes(15),
-                PooledConnectionIdleTimeout = TimeSpan.FromMinutes(2),
-                MaxConnectionsPerServer = 20,
-                EnableMultipleHttp2Connections = true
-            };
 
-            _sapisid = null;
-            if (cookies != null)
+            if (_httpClient == null)
             {
-                foreach (var c in cookies)
+                var handler = new System.Net.Http.SocketsHttpHandler
                 {
-                    if (c.Name == "SAPISID")
-                    {
-                        _sapisid = c.Value;
-                    }
-                    else if (c.Name == "__Secure-3PAPISID" && string.IsNullOrEmpty(_sapisid))
-                    {
-                        _sapisid = c.Value;
-                    }
-                    else if (c.Name == "__Secure-1PAPISID" && string.IsNullOrEmpty(_sapisid))
-                    {
-                        _sapisid = c.Value;
-                    }
-                }
+                    UseCookies = false,
+                    PooledConnectionLifetime = TimeSpan.FromMinutes(15),
+                    PooledConnectionIdleTimeout = TimeSpan.FromMinutes(2),
+                    MaxConnectionsPerServer = 20,
+                    EnableMultipleHttp2Connections = true
+                };
+                _httpClient = new System.Net.Http.HttpClient(handler);
+                _httpClient.DefaultRequestHeaders.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36");
             }
-            _httpClient = new System.Net.Http.HttpClient(handler);
-            _httpClient.DefaultRequestHeaders.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
         }
 
         public async Task<List<SongModel>> SearchSongsAsync(string query)
@@ -1161,17 +1652,26 @@ namespace Melodium.Services
         public async Task<PlaylistDetailsResult> GetPlaylistDetailsAsync(string playlistId)
         {
             await EnsureInitializedAsync();
+
+            // Pokud jde o album (MPREb_), použijeme přímý Innertube album parser
+            if (playlistId.StartsWith("MPREb_", StringComparison.OrdinalIgnoreCase))
+            {
+                return await GetAlbumDetailsAsync(playlistId);
+            }
+
             var result = new PlaylistDetailsResult();
             result.Playlist.Id = playlistId;
 
-            if (string.IsNullOrEmpty(_userChannelName))
+            if (string.IsNullOrEmpty(_userChannelName) && HasAuthCookies)
             {
                 await GetAccountProfileAsync();
             }
 
+            string cleanId = playlistId.StartsWith("VL", StringComparison.OrdinalIgnoreCase) ? playlistId.Substring(2) : playlistId;
+
             try
             {
-                string browseId = playlistId.StartsWith("VL") ? playlistId : "VL" + playlistId;
+                string browseId = playlistId.StartsWith("VL", StringComparison.OrdinalIgnoreCase) ? playlistId : "VL" + playlistId;
                 var body = new
                 {
                     context = CreateInnertubeContext(),
@@ -1179,20 +1679,25 @@ namespace Melodium.Services
                 };
 
                 var root = await PostInnertubeAsync("browse", body);
+                if (root == null && !playlistId.Equals("VLLM", StringComparison.OrdinalIgnoreCase) && !playlistId.Equals("LM", StringComparison.OrdinalIgnoreCase))
+                {
+                    root = await PostInnertubeAsync("browse", body, anonymous: true);
+                }
+
                 if (root != null)
                 {
                     var headerNode = root?["header"];
-                    var editableHeader = headerNode?["musicEditablePlaylistDetailHeaderRenderer"];
+                    var twoColFirstContent = root?["contents"]?["twoColumnBrowseResultsRenderer"]?["tabs"]?[0]?["tabRenderer"]?["content"]?["sectionListRenderer"]?["contents"]?[0];
+
+                    var editableHeader = headerNode?["musicEditablePlaylistDetailHeaderRenderer"]
+                                      ?? twoColFirstContent?["musicEditablePlaylistDetailHeaderRenderer"];
                     bool canEdit = editableHeader != null;
 
                     var responsiveHeader = editableHeader?["header"]?["musicResponsiveHeaderRenderer"]
                                         ?? headerNode?["musicResponsiveHeaderRenderer"]
-                                        ?? headerNode?["musicDetailHeaderRenderer"];
-
-                    if (responsiveHeader == null)
-                    {
-                        responsiveHeader = root?["contents"]?["twoColumnBrowseResultsRenderer"]?["tabs"]?[0]?["tabRenderer"]?["content"]?["sectionListRenderer"]?["contents"]?[0]?["musicResponsiveHeaderRenderer"];
-                    }
+                                        ?? headerNode?["musicDetailHeaderRenderer"]
+                                        ?? twoColFirstContent?["musicResponsiveHeaderRenderer"]
+                                        ?? twoColFirstContent?["musicDetailHeaderRenderer"];
 
                     if (responsiveHeader != null)
                     {
@@ -1205,12 +1710,15 @@ namespace Melodium.Services
                             result.Playlist.Title = title;
                         }
 
-                        var subtitleRuns = responsiveHeader?["subtitle"]?["runs"]?.AsArray()
-                                        ?? responsiveHeader?["straplineTextOne"]?["runs"]?.AsArray();
+                        var strapRuns = responsiveHeader?["straplineTextOne"]?["runs"]?.AsArray();
+                        var subtitleRuns = strapRuns ?? responsiveHeader?["subtitle"]?["runs"]?.AsArray();
                         if (subtitleRuns != null)
                         {
                             var (creator, _) = ParseArtistRuns(subtitleRuns);
-                            result.Playlist.Creator = creator;
+                            if (!string.IsNullOrWhiteSpace(creator))
+                            {
+                                result.Playlist.Creator = creator;
+                            }
                         }
 
                         var descRuns = responsiveHeader?["description"]?["musicDescriptionShelfRenderer"]?["description"]?["runs"]?.AsArray()
@@ -1250,24 +1758,38 @@ namespace Melodium.Services
                     }
 
                     var songs = new List<SongModel>();
-                    ExtractSongsFromNode(root?["contents"], songs);
+                    // Primárně číst jen z hlavní sekce skladeb playlistu (aby se nemíchaly spodní "Doporučené skladby")
+                    var primaryPlaylistShelf = FindNodeByKey(root?["contents"], "musicPlaylistShelfRenderer")
+                                            ?? root?["contents"]?["twoColumnBrowseResultsRenderer"]?["secondaryContents"]?["sectionListRenderer"]?["contents"]?[0];
+                    if (primaryPlaylistShelf != null)
+                    {
+                        ExtractSongsFromNode(primaryPlaylistShelf, songs);
+                    }
+                    if (songs.Count == 0)
+                    {
+                        ExtractSongsFromNode(root?["contents"], songs);
+                    }
 
-                    // Načíst všechny další stránky skladeb přes continuations (až 3000 skladeb)
+                    // Načíst všechny další stránky skladeb přes continuations (starý continuationContents i nový onResponseReceivedActions)
                     try
                     {
-                        string? ctoken = ExtractContinuationToken(root?["contents"] ?? root);
+                        string? ctoken = ExtractContinuationToken(primaryPlaylistShelf ?? root?["contents"] ?? root);
                         int maxPages = 30;
-                        while (!string.IsNullOrEmpty(ctoken) && maxPages-- > 0)
+                        var visitedTokens = new HashSet<string>(StringComparer.Ordinal);
+                        while (!string.IsNullOrEmpty(ctoken) && maxPages-- > 0 && visitedTokens.Add(ctoken))
                         {
-                            var contBody = new { context = CreateInnertubeContext() };
-                            var contRoot = await PostInnertubeAsync($"browse?continuation={ctoken}", contBody);
+                            var contBody = new { context = CreateInnertubeContext(), continuation = ctoken };
+                            var contRoot = await PostInnertubeAsync("browse", contBody);
                             if (contRoot == null) break;
 
-                            var contContents = contRoot?["continuationContents"];
+                            var contContents = contRoot?["continuationContents"]
+                                            ?? contRoot?["onResponseReceivedActions"];
                             if (contContents == null) break;
 
+                            int beforeCount = songs.Count;
                             ExtractSongsFromNode(contContents, songs);
                             ctoken = ExtractContinuationToken(contContents);
+                            if (songs.Count == beforeCount && string.IsNullOrEmpty(ctoken)) break;
                         }
                     }
                     catch (Exception ex)
@@ -1275,21 +1797,35 @@ namespace Melodium.Services
                         Console.WriteLine($"[GetPlaylistDetailsAsync] Chyba při načítání pokračování skladeb: {ex.Message}");
                     }
 
+                    // Deduplikace (zachovat pořadí)
+                    var deduped = new List<SongModel>(songs.Count);
+                    var seenKeys = new HashSet<string>(StringComparer.Ordinal);
+                    foreach (var s in songs)
+                    {
+                        string key = !string.IsNullOrEmpty(s.SetVideoId) ? s.SetVideoId : s.VideoId;
+                        if (!string.IsNullOrEmpty(key) && seenKeys.Add(key))
+                        {
+                            deduped.Add(s);
+                        }
+                    }
+                    songs = deduped;
+
                     if (!canEdit && songs.Any(s => !string.IsNullOrEmpty(s.SetVideoId)))
                     {
                         canEdit = true;
                     }
 
-                    result.Playlist.CanEdit = canEdit;
-
-                    foreach (var s in songs)
+                    if (songs.Count > 0)
                     {
-                        s.CanEdit = result.Playlist.CanEdit;
+                        result.Playlist.CanEdit = canEdit;
+                        foreach (var s in songs)
+                        {
+                            s.CanEdit = result.Playlist.CanEdit;
+                        }
+                        result.Songs = songs;
+                        result.Playlist.SongCount = songs.Count;
+                        return result;
                     }
-
-                    result.Songs = songs;
-                    result.Playlist.SongCount = songs.Count;
-                    return result;
                 }
             }
             catch (Exception ex)
@@ -1297,10 +1833,41 @@ namespace Melodium.Services
                 Console.WriteLine($"Chyba při stahování detailů playlistu: {ex.Message}");
             }
 
-            // Fallback přes YouTubeMusicClient
+            // Fallback 1: Dynamické Mixy / Rádia (RD..., RDTMAK..., RDAMPL..., RDCLAK...) přes Innertube /next
             try
             {
-                string cleanId = playlistId.StartsWith("VL") ? playlistId.Substring(2) : playlistId;
+                var nextBody = new
+                {
+                    context = CreateInnertubeContext(),
+                    playlistId = cleanId,
+                    enablePersistentPlaylistPanel = true,
+                    isAudioOnly = true
+                };
+                var nextRoot = await PostInnertubeAsync("next", nextBody);
+                if (nextRoot != null)
+                {
+                    var mixSongs = new List<SongModel>();
+                    ExtractSongsFromNode(nextRoot, mixSongs);
+                    if (mixSongs.Count > 0)
+                    {
+                        result.Songs = mixSongs.GroupBy(s => s.VideoId).Select(g => g.First()).ToList();
+                        result.Playlist.SongCount = result.Songs.Count;
+                        if (string.IsNullOrWhiteSpace(result.Playlist.ThumbnailUrl))
+                        {
+                            result.Playlist.ThumbnailUrl = result.Songs[0].ThumbnailUrl;
+                        }
+                        return result;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[GetPlaylistDetailsAsync] Fallback /next selhal: {ex.Message}");
+            }
+
+            // Fallback 2: přes YouTubeMusicClient
+            try
+            {
                 var playlistSongs = _client.GetCommunityPlaylistSongsAsync(cleanId);
                 var items = await playlistSongs.FetchItemsAsync(0, 100);
                 foreach (var song in items)
@@ -1323,6 +1890,30 @@ namespace Melodium.Services
             catch { }
 
             return result;
+        }
+
+        private static System.Text.Json.Nodes.JsonNode? FindNodeByKey(System.Text.Json.Nodes.JsonNode? node, string key)
+        {
+            if (node == null) return null;
+            if (node is System.Text.Json.Nodes.JsonObject obj)
+            {
+                if (obj.TryGetPropertyValue(key, out var found) && found != null)
+                    return found;
+                foreach (var prop in obj)
+                {
+                    var res = FindNodeByKey(prop.Value, key);
+                    if (res != null) return res;
+                }
+            }
+            else if (node is System.Text.Json.Nodes.JsonArray arr)
+            {
+                foreach (var item in arr)
+                {
+                    var res = FindNodeByKey(item, key);
+                    if (res != null) return res;
+                }
+            }
+            return null;
         }
 
         public async Task<List<SongModel>> GetPlaylistSongsAsync(string playlistId)
@@ -1609,9 +2200,83 @@ namespace Melodium.Services
             return false;
         }
 
-        public async Task<List<SongModel>> GetAlbumSongsAsync(string albumId)
+        public async Task<PlaylistDetailsResult> GetAlbumDetailsAsync(string albumId)
         {
-            var results = new List<SongModel>();
+            await EnsureInitializedAsync();
+            var result = new PlaylistDetailsResult();
+            result.Playlist.Id = albumId;
+            result.Playlist.CanEdit = false;
+
+            try
+            {
+                var body = new { context = CreateInnertubeContext(), browseId = albumId };
+                var root = await PostInnertubeAsync("browse", body)
+                        ?? await PostInnertubeAsync("browse", body, anonymous: true);
+
+                if (root != null)
+                {
+                    var header = FindNodeByKey(root, "musicResponsiveHeaderRenderer")
+                              ?? FindNodeByKey(root, "musicDetailHeaderRenderer");
+
+                    string albumArtist = "Neznámý interpret";
+                    string? albumArtistId = null;
+                    string? albumThumb = null;
+
+                    if (header != null)
+                    {
+                        var titleRuns = header?["title"]?["runs"]?.AsArray();
+                        string? title = titleRuns != null
+                            ? string.Join("", titleRuns.Select(r => r?["text"]?.ToString()))
+                            : header?["title"]?["simpleText"]?.ToString();
+                        if (!string.IsNullOrWhiteSpace(title)) result.Playlist.Title = title;
+
+                        var strapRuns = header?["straplineTextOne"]?["runs"]?.AsArray()
+                                     ?? header?["subtitle"]?["runs"]?.AsArray();
+                        if (strapRuns != null)
+                        {
+                            var (art, artId) = ParseArtistRuns(strapRuns);
+                            if (!string.IsNullOrWhiteSpace(art)) albumArtist = art;
+                            albumArtistId = artId;
+                            result.Playlist.Creator = albumArtist;
+                        }
+
+                        var descRuns = header?["description"]?["musicDescriptionShelfRenderer"]?["description"]?["runs"]?.AsArray()
+                                    ?? header?["description"]?["runs"]?.AsArray();
+                        if (descRuns != null)
+                        {
+                            result.Playlist.Description = string.Join("", descRuns.Select(r => r?["text"]?.ToString()));
+                        }
+
+                        var thumbs = header?["thumbnail"]?["musicThumbnailRenderer"]?["thumbnail"]?["thumbnails"]?.AsArray();
+                        albumThumb = thumbs?.LastOrDefault()?["url"]?.ToString() ?? thumbs?.FirstOrDefault()?["url"]?.ToString();
+                        result.Playlist.ThumbnailUrl = albumThumb;
+                    }
+
+                    var shelf = FindNodeByKey(root?["contents"], "musicShelfRenderer") ?? root?["contents"];
+                    var songs = new List<SongModel>();
+                    ExtractSongsFromNode(shelf, songs);
+
+                    if (songs.Count > 0)
+                    {
+                        foreach (var s in songs)
+                        {
+                            if (string.IsNullOrWhiteSpace(s.Artist) || s.Artist == "Neznámý interpret") s.Artist = albumArtist;
+                            if (string.IsNullOrWhiteSpace(s.ArtistId)) s.ArtistId = albumArtistId;
+                            if (string.IsNullOrWhiteSpace(s.ThumbnailUrl)) s.ThumbnailUrl = albumThumb;
+                            s.CanEdit = false;
+                        }
+                        result.Songs = songs.GroupBy(s => s.VideoId).Select(g => g.First()).ToList();
+                        result.Playlist.SongCount = result.Songs.Count;
+                        return result;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Chyba při přímém Innertube stahování alba: {ex.Message}");
+            }
+
+            // Fallback přes YouTubeMusicClient
             try
             {
                 var albumInfo = await _client.GetAlbumInfoAsync(albumId);
@@ -1623,9 +2288,13 @@ namespace Melodium.Services
                     string? artistId = albumInfo.Artists?.FirstOrDefault(a => !string.IsNullOrEmpty(a.Id))?.Id;
                     string? thumbnailUrl = albumInfo.Thumbnails?.LastOrDefault()?.Url ?? albumInfo.Thumbnails?.FirstOrDefault()?.Url;
 
+                    result.Playlist.Title = albumInfo.Name ?? result.Playlist.Title;
+                    result.Playlist.Creator = artistName;
+                    result.Playlist.ThumbnailUrl = thumbnailUrl;
+
                     foreach (var song in albumInfo.Songs)
                     {
-                        results.Add(new SongModel
+                        result.Songs.Add(new SongModel
                         {
                             VideoId = song.Id,
                             Title = song.Name,
@@ -1634,13 +2303,20 @@ namespace Melodium.Services
                             ThumbnailUrl = thumbnailUrl
                         });
                     }
+                    result.Playlist.SongCount = result.Songs.Count;
                 }
             }
             catch (Exception ex)
             {
                 Console.WriteLine($"Chyba při stahování skladeb alba: {ex.Message}");
             }
-            return results;
+            return result;
+        }
+
+        public async Task<List<SongModel>> GetAlbumSongsAsync(string albumId)
+        {
+            var details = await GetAlbumDetailsAsync(albumId);
+            return details.Songs;
         }
         // --- Nové funkce pro Domů a Rádio ---
 
@@ -1923,6 +2599,8 @@ namespace Melodium.Services
                             string? browseId = browseEndpoint?["browseId"]?.ToString();
                             string? pageType = browseEndpoint?["browseEndpointContextSupportedConfigs"]?["browseEndpointContextMusicConfig"]?["pageType"]?.ToString();
                             string? watchVid = twoRow?["navigationEndpoint"]?["watchEndpoint"]?["videoId"]?.ToString();
+                            string? watchPlaylistId = twoRow?["navigationEndpoint"]?["watchPlaylistEndpoint"]?["playlistId"]?.ToString()
+                                                   ?? twoRow?["thumbnailOverlay"]?["musicItemThumbnailOverlayRenderer"]?["content"]?["musicPlayButtonRenderer"]?["playNavigationEndpoint"]?["watchPlaylistEndpoint"]?["playlistId"]?.ToString();
 
                             if (!string.IsNullOrEmpty(browseId))
                             {
@@ -1949,11 +2627,12 @@ namespace Melodium.Services
                                 }
                                 else if (pageType == "MUSIC_PAGE_TYPE_ALBUM" || browseId.StartsWith("MPREb_"))
                                 {
+                                    var (albumArtist, _) = ParseArtistRuns(subRuns);
                                     var album = new AlbumModel
                                     {
                                         Id = browseId,
                                         Title = itemTitle,
-                                        ArtistName = itemSub,
+                                        ArtistName = !string.IsNullOrWhiteSpace(albumArtist) && albumArtist != "Neznámý interpret" ? albumArtist : itemSub,
                                         ThumbnailUrl = thumb
                                     };
                                     section.Items.Add(new HomeItemModel
@@ -1991,11 +2670,13 @@ namespace Melodium.Services
 
                             if (!string.IsNullOrEmpty(watchVid))
                             {
+                                var (parsedArtist, parsedArtistId) = ParseArtistRuns(subRuns);
                                 var song = new SongModel
                                 {
                                     VideoId = watchVid,
                                     Title = itemTitle,
-                                    Artist = itemSub,
+                                    Artist = !string.IsNullOrWhiteSpace(parsedArtist) && parsedArtist != "Neznámý interpret" ? parsedArtist : itemSub,
+                                    ArtistId = parsedArtistId,
                                     ThumbnailUrl = thumb
                                 };
                                 section.Items.Add(new HomeItemModel
@@ -2009,6 +2690,27 @@ namespace Melodium.Services
                                 });
                                 continue;
                             }
+
+                            if (!string.IsNullOrEmpty(watchPlaylistId))
+                            {
+                                var playlist = new PlaylistModel
+                                {
+                                    Id = watchPlaylistId,
+                                    Title = itemTitle,
+                                    ThumbnailUrl = thumb,
+                                    Creator = string.IsNullOrWhiteSpace(itemSub) ? "YouTube Music Mix" : itemSub
+                                };
+                                section.Items.Add(new HomeItemModel
+                                {
+                                    Type = HomeItemType.Playlist,
+                                    Id = watchPlaylistId,
+                                    Title = itemTitle,
+                                    Subtitle = itemSub,
+                                    ThumbnailUrl = thumb,
+                                    Playlist = playlist
+                                });
+                                continue;
+                            }
                         }
 
                         var responsive = c?["musicResponsiveListItemRenderer"];
@@ -2019,12 +2721,14 @@ namespace Melodium.Services
 
                             var sRuns = responsive?["flexColumns"]?[1]?["musicResponsiveListItemFlexColumnRenderer"]?["text"]?["runs"]?.AsArray();
                             string subText = sRuns != null ? string.Join("", sRuns.Select(r => r?["text"]?.ToString())) : "";
+                            var (parsedArtist, parsedArtistId) = ParseArtistRuns(sRuns);
 
                             var thumbs = responsive?["thumbnail"]?["musicThumbnailRenderer"]?["thumbnail"]?["thumbnails"]?.AsArray();
                             string? thumb = thumbs?.LastOrDefault()?["url"]?.ToString() ?? thumbs?.FirstOrDefault()?["url"]?.ToString();
 
                             string? vid = responsive?["playlistItemData"]?["videoId"]?.ToString()
-                                       ?? responsive?["navigationEndpoint"]?["watchEndpoint"]?["videoId"]?.ToString();
+                                       ?? responsive?["navigationEndpoint"]?["watchEndpoint"]?["videoId"]?.ToString()
+                                       ?? responsive?["overlay"]?["musicItemThumbnailOverlayRenderer"]?["content"]?["musicPlayButtonRenderer"]?["playNavigationEndpoint"]?["watchEndpoint"]?["videoId"]?.ToString();
 
                             if (!string.IsNullOrEmpty(vid))
                             {
@@ -2032,7 +2736,8 @@ namespace Melodium.Services
                                 {
                                     VideoId = vid,
                                     Title = t,
-                                    Artist = subText,
+                                    Artist = !string.IsNullOrWhiteSpace(parsedArtist) && parsedArtist != "Neznámý interpret" ? parsedArtist : subText,
+                                    ArtistId = parsedArtistId,
                                     ThumbnailUrl = thumb
                                 };
                                 section.Items.Add(new HomeItemModel
@@ -2537,8 +3242,18 @@ namespace Melodium.Services
                 }
                 foreach (var prop in obj)
                 {
-                    if (prop.Key == "contents" || prop.Key == "continuations" || prop.Key == "continuationContents" ||
-                        prop.Key.EndsWith("Continuation") || prop.Key.EndsWith("Renderer") || prop.Key == "tabs" || prop.Key == "tabRenderer")
+                    if (prop.Key == "contents" ||
+                        prop.Key == "secondaryContents" ||
+                        prop.Key == "continuations" ||
+                        prop.Key == "continuationContents" ||
+                        prop.Key == "onResponseReceivedActions" ||
+                        prop.Key == "appendContinuationItemsAction" ||
+                        prop.Key == "continuationItems" ||
+                        prop.Key == "continuationEndpoint" ||
+                        prop.Key == "tabs" ||
+                        prop.Key == "content" ||
+                        prop.Key.EndsWith("Continuation", StringComparison.Ordinal) ||
+                        prop.Key.EndsWith("Renderer", StringComparison.Ordinal))
                     {
                         var token = ExtractContinuationToken(prop.Value);
                         if (!string.IsNullOrEmpty(token)) return token;
@@ -2778,23 +3493,76 @@ namespace Melodium.Services
             }
         }
 
+        private static string CleanArtistQueryName(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+            string cleaned = raw.Trim();
+
+            // Odstranit případný prefix typu "Skladba • " nebo "Song • "
+            string[] prefixes = { "Skladba •", "Píseň •", "Song •", "Video •", "Interpret •", "Artist •" };
+            foreach (var p in prefixes)
+            {
+                if (cleaned.StartsWith(p, StringComparison.OrdinalIgnoreCase))
+                {
+                    cleaned = cleaned.Substring(p.Length).Trim();
+                }
+            }
+
+            // Vzít část před případným oddělovačem " • " (např. "NEFFEX • 34 mil. zhlédnutí")
+            int bulletIdx = cleaned.IndexOf('•');
+            if (bulletIdx > 0)
+            {
+                cleaned = cleaned.Substring(0, bulletIdx).Trim();
+            }
+
+            return cleaned;
+        }
+
+        private async Task<(string? Id, string? Name)> ResolveArtistIdViaInnertubeAsync(string query)
+        {
+            if (string.IsNullOrWhiteSpace(query)) return (null, null);
+            try
+            {
+                var body = new
+                {
+                    context = CreateInnertubeContext(),
+                    query = query,
+                    @params = "EgWKAQIgAWoKEAkQBRAKEAMQBBAK" // Filtr: Interpreti
+                };
+                var root = await PostInnertubeAsync("search", body)
+                        ?? await PostInnertubeAsync("search", body, anonymous: true);
+                if (root != null)
+                {
+                    var found = new List<ArtistModel>();
+                    ExtractArtistsFromNode(root, found, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+                    var top = found.FirstOrDefault(a => !string.IsNullOrEmpty(a.Id) && a.Id.StartsWith("UC", StringComparison.Ordinal));
+                    if (top != null)
+                    {
+                        return (top.Id, top.Name);
+                    }
+                }
+            }
+            catch { }
+            return (null, null);
+        }
+
         public async Task<ArtistDetailsModel?> GetArtistDetailsAsync(string? artistId, string? artistName)
         {
             await EnsureInitializedAsync();
 
             try
             {
-                string resolvedId = artistId ?? string.Empty;
+                string resolvedId = artistId?.Trim() ?? string.Empty;
+                string cleanedName = CleanArtistQueryName(artistName ?? string.Empty);
 
-                // Pokud artistId není kanál (nezačíná UC), vyhledáme interpreta pro získání ID
-                if (string.IsNullOrEmpty(resolvedId) || !resolvedId.StartsWith("UC"))
+                // 1. Pokud artistId není kanál (nezačíná UC), dohledáme UC ID přes přímý Innertube search (a fallback _client)
+                if (string.IsNullOrEmpty(resolvedId) || !resolvedId.StartsWith("UC", StringComparison.Ordinal))
                 {
-                    if (!string.IsNullOrWhiteSpace(artistName))
+                    if (!string.IsNullOrWhiteSpace(cleanedName))
                     {
-                        var candidateNames = new List<string> { artistName.Trim() };
-
-                        var primary = artistName.Split(new[] { ',', '&', ';', '/' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?
-                            .Split(new[] { " feat.", " feat ", " ft.", " ft ", " a " }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?
+                        var candidateNames = new List<string> { cleanedName };
+                        var primary = cleanedName.Split(new[] { ',', '&', ';', '/' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?
+                            .Split(new[] { " feat.", " feat ", " ft.", " ft ", " a ", " x " }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?
                             .Trim();
 
                         if (!string.IsNullOrEmpty(primary) && !candidateNames.Contains(primary, StringComparer.OrdinalIgnoreCase))
@@ -2804,6 +3572,14 @@ namespace Melodium.Services
 
                         foreach (var candidate in candidateNames)
                         {
+                            var (foundId, foundName) = await ResolveArtistIdViaInnertubeAsync(candidate);
+                            if (!string.IsNullOrEmpty(foundId))
+                            {
+                                resolvedId = foundId;
+                                if (!string.IsNullOrWhiteSpace(foundName)) cleanedName = foundName;
+                                break;
+                            }
+
                             try
                             {
                                 var artistSearch = _client.SearchAsync(candidate, SearchCategory.Artists);
@@ -2812,10 +3588,7 @@ namespace Melodium.Services
                                 if (topArtist != null && !string.IsNullOrEmpty(topArtist.Id))
                                 {
                                     resolvedId = topArtist.Id;
-                                    if (string.IsNullOrEmpty(artistName) || candidate != artistName)
-                                    {
-                                        artistName = topArtist.Name;
-                                    }
+                                    if (!string.IsNullOrWhiteSpace(topArtist.Name)) cleanedName = topArtist.Name;
                                     break;
                                 }
                             }
@@ -2824,75 +3597,268 @@ namespace Melodium.Services
                     }
                 }
 
-                if (string.IsNullOrEmpty(resolvedId) && string.IsNullOrWhiteSpace(artistName))
+                if (string.IsNullOrEmpty(resolvedId) && string.IsNullOrWhiteSpace(cleanedName))
                 {
                     return null;
                 }
 
-                YouTubeMusicAPI.Models.Info.ArtistInfo? artistInfo = null;
-                if (!string.IsNullOrEmpty(resolvedId) && resolvedId.StartsWith("UC"))
+                var details = new ArtistDetailsModel
+                {
+                    Id = resolvedId,
+                    Name = !string.IsNullOrWhiteSpace(cleanedName) ? cleanedName : "Neznámý interpret"
+                };
+
+                bool loadedFromInnertube = false;
+
+                // 2. Primární cesta: přímý Innertube browse na stránku interpreta (UC...)
+                if (!string.IsNullOrEmpty(resolvedId) && resolvedId.StartsWith("UC", StringComparison.Ordinal))
+                {
+                    var body = new { context = CreateInnertubeContext(), browseId = resolvedId };
+                    var root = await PostInnertubeAsync("browse", body)
+                            ?? await PostInnertubeAsync("browse", body, anonymous: true);
+
+                    if (root != null)
+                    {
+                        var header = root?["header"]?["musicImmersiveHeaderRenderer"]
+                                  ?? root?["header"]?["musicVisualHeaderRenderer"]
+                                  ?? root?["header"]?["musicDetailHeaderRenderer"];
+
+                        if (header != null)
+                        {
+                            var titleRuns = header?["title"]?["runs"]?.AsArray();
+                            string? hName = titleRuns != null
+                                ? string.Join("", titleRuns.Select(r => r?["text"]?.ToString()))
+                                : header?["title"]?["simpleText"]?.ToString();
+                            if (!string.IsNullOrWhiteSpace(hName)) details.Name = hName;
+
+                            var descRuns = header?["description"]?["runs"]?.AsArray();
+                            string? desc = descRuns != null
+                                ? string.Join("", descRuns.Select(r => r?["text"]?.ToString()))
+                                : header?["description"]?["simpleText"]?.ToString();
+                            if (!string.IsNullOrWhiteSpace(desc)) details.Description = desc;
+
+                            var subBtn = header?["subscriptionButton"]?["subscribeButtonRenderer"];
+                            var subRuns = subBtn?["longSubscriberCountText"]?["runs"]?.AsArray()
+                                       ?? subBtn?["subscriberCountText"]?["runs"]?.AsArray()
+                                       ?? header?["monthlyListenerCount"]?["runs"]?.AsArray();
+                            string? subs = subRuns != null
+                                ? string.Join("", subRuns.Select(r => r?["text"]?.ToString()))
+                                : subBtn?["subscriberCountText"]?["simpleText"]?.ToString()
+                                  ?? header?["monthlyListenerCount"]?["simpleText"]?.ToString();
+                            if (!string.IsNullOrWhiteSpace(subs)) details.Subscribers = subs;
+
+                            var thumbs = header?["thumbnail"]?["musicThumbnailRenderer"]?["thumbnail"]?["thumbnails"]?.AsArray()
+                                      ?? header?["foregroundThumbnail"]?["musicThumbnailRenderer"]?["thumbnail"]?["thumbnails"]?.AsArray();
+                            details.ThumbnailUrl = thumbs?.LastOrDefault()?["url"]?.ToString() ?? thumbs?.FirstOrDefault()?["url"]?.ToString();
+                            loadedFromInnertube = true;
+                        }
+
+                        var sectionContents = root?["contents"]?["singleColumnBrowseResultsRenderer"]?["tabs"]?[0]?["tabRenderer"]?["content"]?["sectionListRenderer"]?["contents"]?.AsArray();
+                        if (sectionContents != null)
+                        {
+                            var seenSongs = new HashSet<string>(StringComparer.Ordinal);
+                            var seenAlbums = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                            var seenArtists = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                            var seenPlaylists = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                            foreach (var section in sectionContents)
+                            {
+                                // Top skladby (musicShelfRenderer)
+                                var shelf = section?["musicShelfRenderer"];
+                                if (shelf != null)
+                                {
+                                    var shelfSongs = new List<SongModel>();
+                                    ExtractSongsFromNode(shelf, shelfSongs);
+                                    foreach (var s in shelfSongs)
+                                    {
+                                        if (!string.IsNullOrEmpty(s.VideoId) && seenSongs.Add(s.VideoId))
+                                        {
+                                            if (string.IsNullOrWhiteSpace(s.Artist) || s.Artist == "Neznámý interpret") s.Artist = details.Name;
+                                            if (string.IsNullOrWhiteSpace(s.ArtistId)) s.ArtistId = details.Id;
+                                            details.TopSongs.Add(s);
+                                        }
+                                    }
+
+                                    // Pokud má sekce "Zobrazit vše" browseId, dotáhneme plný seznam populárních skladeb
+                                    var moreBrowseId = shelf?["bottomEndpoint"]?["browseEndpoint"]?["browseId"]?.ToString();
+                                    if (!string.IsNullOrEmpty(moreBrowseId) && details.TopSongs.Count <= 6)
+                                    {
+                                        try
+                                        {
+                                            var moreRoot = await PostInnertubeAsync("browse", new { context = CreateInnertubeContext(), browseId = moreBrowseId });
+                                            if (moreRoot != null)
+                                            {
+                                                var extraSongs = new List<SongModel>();
+                                                ExtractSongsFromNode(moreRoot?["contents"], extraSongs);
+                                                foreach (var es in extraSongs.Take(25))
+                                                {
+                                                    if (!string.IsNullOrEmpty(es.VideoId) && seenSongs.Add(es.VideoId))
+                                                    {
+                                                        if (string.IsNullOrWhiteSpace(es.Artist) || es.Artist == "Neznámý interpret") es.Artist = details.Name;
+                                                        if (string.IsNullOrWhiteSpace(es.ArtistId)) es.ArtistId = details.Id;
+                                                        details.TopSongs.Add(es);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        catch { }
+                                    }
+                                    continue;
+                                }
+
+                                // Sekce karuselů: Alba, Singly a EP, Podobní interpreti, Playlisty
+                                var carousel = section?["musicCarouselShelfRenderer"];
+                                if (carousel != null)
+                                {
+                                    var cTitleRuns = carousel?["header"]?["musicCarouselShelfBasicHeaderRenderer"]?["title"]?["runs"]?.AsArray();
+                                    string cTitle = cTitleRuns != null
+                                        ? string.Join("", cTitleRuns.Select(r => r?["text"]?.ToString()))
+                                        : carousel?["header"]?["musicCarouselShelfBasicHeaderRenderer"]?["title"]?["simpleText"]?.ToString() ?? "";
+
+                                    bool isSinglesShelf = cTitle.Contains("Singl", StringComparison.OrdinalIgnoreCase) ||
+                                                          cTitle.Contains("EP", StringComparison.OrdinalIgnoreCase);
+
+                                    var cItems = carousel?["contents"]?.AsArray();
+                                    if (cItems == null) continue;
+
+                                    foreach (var item in cItems)
+                                    {
+                                        var twoRow = item?["musicTwoRowItemRenderer"];
+                                        if (twoRow == null) continue;
+
+                                        var browseEp = twoRow?["navigationEndpoint"]?["browseEndpoint"];
+                                        string? bId = browseEp?["browseId"]?.ToString();
+                                        string? pType = browseEp?["browseEndpointContextSupportedConfigs"]?["browseEndpointContextMusicConfig"]?["pageType"]?.ToString();
+
+                                        var tRuns = twoRow?["title"]?["runs"]?.AsArray();
+                                        string iTitle = tRuns != null ? string.Join("", tRuns.Select(r => r?["text"]?.ToString())) : twoRow?["title"]?["simpleText"]?.ToString() ?? "";
+
+                                        var subRuns = twoRow?["subtitle"]?["runs"]?.AsArray();
+                                        string iSub = subRuns != null ? string.Join("", subRuns.Select(r => r?["text"]?.ToString())) : twoRow?["subtitle"]?["simpleText"]?.ToString() ?? "";
+
+                                        var thumbs = twoRow?["thumbnailRenderer"]?["musicThumbnailRenderer"]?["thumbnail"]?["thumbnails"]?.AsArray();
+                                        string? thumb = thumbs?.LastOrDefault()?["url"]?.ToString() ?? thumbs?.FirstOrDefault()?["url"]?.ToString();
+
+                                        if (string.IsNullOrEmpty(bId)) continue;
+
+                                        if (pType == "MUSIC_PAGE_TYPE_ALBUM" || bId.StartsWith("MPREb_", StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            if (seenAlbums.Add(bId))
+                                            {
+                                                int year = 0;
+                                                if (subRuns != null)
+                                                {
+                                                    foreach (var r in subRuns)
+                                                    {
+                                                        var txt = r?["text"]?.ToString()?.Trim();
+                                                        if (int.TryParse(txt, out int y) && y >= 1900 && y <= 2100) { year = y; break; }
+                                                    }
+                                                }
+                                                var albumModel = new AlbumModel
+                                                {
+                                                    Id = bId,
+                                                    Title = iTitle,
+                                                    ArtistName = details.Name,
+                                                    ReleaseYear = year,
+                                                    ThumbnailUrl = thumb
+                                                };
+                                                if (isSinglesShelf || iSub.Contains("Singl", StringComparison.OrdinalIgnoreCase) || iSub.Contains("EP", StringComparison.OrdinalIgnoreCase))
+                                                {
+                                                    details.Singles.Add(albumModel);
+                                                }
+                                                else
+                                                {
+                                                    details.Albums.Add(albumModel);
+                                                }
+                                            }
+                                        }
+                                        else if (pType == "MUSIC_PAGE_TYPE_ARTIST" || bId.StartsWith("UC", StringComparison.Ordinal))
+                                        {
+                                            if (!bId.Equals(details.Id, StringComparison.Ordinal) && seenArtists.Add(bId))
+                                            {
+                                                details.RelatedArtists.Add(new ArtistModel
+                                                {
+                                                    Id = bId,
+                                                    Name = iTitle,
+                                                    Subscribers = iSub,
+                                                    ThumbnailUrl = thumb
+                                                });
+                                            }
+                                        }
+                                        else if (pType == "MUSIC_PAGE_TYPE_PLAYLIST" || bId.StartsWith("VL", StringComparison.Ordinal) || bId.StartsWith("PL", StringComparison.Ordinal))
+                                        {
+                                            string plId = bId.StartsWith("VL", StringComparison.Ordinal) ? bId.Substring(2) : bId;
+                                            if (seenPlaylists.Add(plId))
+                                            {
+                                                details.FeaturedPlaylists.Add(new PlaylistModel
+                                                {
+                                                    Id = plId,
+                                                    Title = iTitle,
+                                                    Creator = iSub,
+                                                    ThumbnailUrl = thumb
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3. Fallback přes YouTubeMusicAPI jen pokud přímý Innertube nevrátil obsah
+                if (!loadedFromInnertube && !string.IsNullOrEmpty(resolvedId) && resolvedId.StartsWith("UC", StringComparison.Ordinal))
                 {
                     try
                     {
-                        artistInfo = await _client.GetArtistInfoAsync(resolvedId);
+                        var artistInfo = await _client.GetArtistInfoAsync(resolvedId);
+                        if (artistInfo != null)
+                        {
+                            if (!string.IsNullOrWhiteSpace(artistInfo.Name)) details.Name = artistInfo.Name;
+                            details.Description ??= artistInfo.Description;
+                            details.Subscribers ??= artistInfo.SubscribersInfo;
+                            details.ThumbnailUrl ??= artistInfo.Thumbnails?.LastOrDefault()?.Url ?? artistInfo.Thumbnails?.FirstOrDefault()?.Url;
+
+                            if (artistInfo.Albums != null && details.Albums.Count == 0 && details.Singles.Count == 0)
+                            {
+                                foreach (var a in artistInfo.Albums)
+                                {
+                                    var albumModel = new AlbumModel
+                                    {
+                                        Id = a.Id,
+                                        Title = a.Name,
+                                        ArtistName = details.Name,
+                                        ReleaseYear = a.ReleaseYear,
+                                        ThumbnailUrl = a.Thumbnails?.LastOrDefault()?.Url ?? a.Thumbnails?.FirstOrDefault()?.Url
+                                    };
+                                    if (a.IsSingle) details.Singles.Add(albumModel);
+                                    else details.Albums.Add(albumModel);
+                                }
+                            }
+
+                            if (artistInfo.Songs != null && details.TopSongs.Count == 0)
+                            {
+                                foreach (var s in artistInfo.Songs)
+                                {
+                                    details.TopSongs.Add(new SongModel
+                                    {
+                                        VideoId = s.Id,
+                                        Title = s.Name,
+                                        Artist = details.Name,
+                                        ArtistId = details.Id,
+                                        ThumbnailUrl = s.Thumbnails?.LastOrDefault()?.Url ?? s.Thumbnails?.FirstOrDefault()?.Url
+                                    });
+                                }
+                            }
+                        }
                     }
                     catch (Exception ex)
                     {
-                        System.Diagnostics.Debug.WriteLine($"GetArtistInfoAsync pro {resolvedId} vyhodilo: {ex.Message}");
+                        System.Diagnostics.Debug.WriteLine($"GetArtistInfoAsync fallback pro {resolvedId} selhal: {ex.Message}");
                     }
                 }
 
-                var details = new ArtistDetailsModel
-                {
-                    Id = !string.IsNullOrEmpty(resolvedId) ? resolvedId : (artistInfo?.Id ?? string.Empty),
-                    Name = artistInfo?.Name ?? artistName ?? "Neznámý interpret",
-                    Description = artistInfo?.Description,
-                    Subscribers = artistInfo?.SubscribersInfo,
-                    ThumbnailUrl = artistInfo?.Thumbnails?.LastOrDefault()?.Url ?? artistInfo?.Thumbnails?.FirstOrDefault()?.Url
-                };
-
-                // Alba a singly
-                if (artistInfo?.Albums != null)
-                {
-                    foreach (var a in artistInfo.Albums)
-                    {
-                        var albumModel = new AlbumModel
-                        {
-                            Id = a.Id,
-                            Title = a.Name,
-                            ArtistName = details.Name,
-                            ReleaseYear = a.ReleaseYear,
-                            ThumbnailUrl = a.Thumbnails?.LastOrDefault()?.Url ?? a.Thumbnails?.FirstOrDefault()?.Url
-                        };
-
-                        if (a.IsSingle)
-                        {
-                            details.Singles.Add(albumModel);
-                        }
-                        else
-                        {
-                            details.Albums.Add(albumModel);
-                        }
-                    }
-                }
-
-                // Populární skladby: nejprve zkusit přímo ze stránky interpreta
-                if (artistInfo?.Songs != null && artistInfo.Songs.Length > 0)
-                {
-                    foreach (var s in artistInfo.Songs)
-                    {
-                        details.TopSongs.Add(new SongModel
-                        {
-                            VideoId = s.Id,
-                            Title = s.Name,
-                            Artist = details.Name,
-                            ArtistId = details.Id,
-                            ThumbnailUrl = s.Thumbnails?.LastOrDefault()?.Url ?? s.Thumbnails?.FirstOrDefault()?.Url
-                        });
-                    }
-                }
-
-                // Pokud artistInfo.Songs bylo prázdné, dohledat populární skladby interpreta přes vyhledávání
+                // 4. Záložní vyhledání skladeb interpreta, pokud TopSongs zůstalo prázdné
                 if (details.TopSongs.Count == 0 && !string.IsNullOrWhiteSpace(details.Name))
                 {
                     try
@@ -2913,7 +3879,6 @@ namespace Melodium.Services
                     }
                 }
 
-                // Pokud interpret neměl thumbnail ze stránky, použít z první skladby
                 if (string.IsNullOrEmpty(details.ThumbnailUrl) && details.TopSongs.Count > 0)
                 {
                     details.ThumbnailUrl = details.TopSongs.FirstOrDefault(s => !string.IsNullOrEmpty(s.ThumbnailUrl))?.ThumbnailUrl;

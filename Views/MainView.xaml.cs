@@ -29,6 +29,11 @@ public sealed partial class MainView : UserControl
 
         this.Loaded += (s, e) =>
         {
+            if (AuthWebViewHost != null && App.Services?.GetService(typeof(WebViewAuthService)) is WebViewAuthService authSvc)
+            {
+                authSvc.AttachHost(AuthWebViewHost);
+            }
+
             SetupBlurEffect();
             SyncNavSelection(ViewModel?.CurrentView ?? "Home");
 
@@ -91,8 +96,33 @@ public sealed partial class MainView : UserControl
         }
     }
 
-    private void OnNavHomeClick(object sender, RoutedEventArgs e) => ViewModel?.NavigateCommand.Execute("Home");
+    private async void OnNavHomeClick(object sender, RoutedEventArgs e)
+    {
+        if (ViewModel == null) return;
+        if (ViewModel.CurrentView == "Home")
+        {
+            AnimateReloadIcon(TitleBarReloadIconRotation);
+            AnimateReloadIcon(HomeReloadIconRotation);
+            await ViewModel.RefreshHomeAsync();
+        }
+        else
+        {
+            ViewModel.NavigateCommand.Execute("Home");
+        }
+    }
     private void OnNavExploreClick(object sender, RoutedEventArgs e) => ViewModel?.NavigateCommand.Execute("Explore");
+    private void OnNavProfileClick(object sender, RoutedEventArgs e)
+    {
+        if (ViewModel == null) return;
+        if (ViewModel.IsLoggedIn)
+        {
+            ViewModel.NavigateCommand.Execute("Profile");
+        }
+        else
+        {
+            OpenLoginWindow();
+        }
+    }
     private void OnNavLibraryClick(object sender, RoutedEventArgs e) => ViewModel?.NavigateCommand.Execute("Library");
     private void OnNavSettingsClick(object sender, RoutedEventArgs e) => ViewModel?.NavigateCommand.Execute("Settings");
     private void OnNavWhatsNewClick(object sender, RoutedEventArgs e)
@@ -289,6 +319,16 @@ public sealed partial class MainView : UserControl
             if (ViewModel != null && ViewModel.IsFullScreenPlayerVisible)
             {
                 ViewModel.IsFullScreenPlayerVisible = false;
+                e.Handled = true;
+            }
+        }
+        else if (e.Key == Windows.System.VirtualKey.F5)
+        {
+            if (ViewModel != null)
+            {
+                AnimateReloadIcon(TitleBarReloadIconRotation);
+                AnimateReloadIcon(HomeReloadIconRotation);
+                _ = ViewModel.RefreshCurrentViewAsync();
                 e.Handled = true;
             }
         }
@@ -503,41 +543,49 @@ public sealed partial class MainView : UserControl
         _trendingAlbumsStoryboard.Begin();
     }
 
-    private void OnHorizontalScrollViewerPointerWheelChanged(object sender, PointerRoutedEventArgs e)
+    private void AnimateReloadIcon(RotateTransform? transform)
     {
-        if (sender is ScrollViewer sv)
+        if (transform == null) return;
+        var anim = new DoubleAnimation
         {
-            var pointerPoint = e.GetCurrentPoint(sv);
-            bool isHorizontalWheel = pointerPoint.Properties.IsHorizontalMouseWheel;
-            bool isShiftDown = (e.KeyModifiers & Windows.System.VirtualKeyModifiers.Shift) == Windows.System.VirtualKeyModifiers.Shift;
+            From = 0,
+            To = 360,
+            Duration = new Duration(TimeSpan.FromMilliseconds(650)),
+            EasingFunction = new CircleEase { EasingMode = EasingMode.EaseOut }
+        };
+        var sb = new Storyboard();
+        Storyboard.SetTarget(anim, transform);
+        Storyboard.SetTargetProperty(anim, "Angle");
+        sb.Children.Add(anim);
+        sb.Begin();
+    }
 
-            // Pouze při držení Shiftu nebo horizontálním naklonění kolečka myši posouváme horizontální kontejner.
-            // Běžné vertikální kolečko necháme probublat výše, aby vertikální rolování stránky nikdy nezamrzlo.
-            if (isHorizontalWheel || isShiftDown)
-            {
-                int delta = pointerPoint.Properties.MouseWheelDelta;
-                if (delta != 0)
-                {
-                    double scrollStep = 240.0;
-                    double targetOffset = sv.HorizontalOffset - (Math.Sign(delta) * scrollStep);
-                    targetOffset = Math.Clamp(targetOffset, 0, sv.ScrollableWidth);
-                    if (Math.Abs(targetOffset - sv.HorizontalOffset) > 0.5)
-                    {
-                        sv.ChangeView(targetOffset, null, null, disableAnimation: false);
-                        e.Handled = true;
-                    }
-                }
-            }
+    private async void OnHomeReloadButtonClick(object sender, RoutedEventArgs e)
+    {
+        AnimateReloadIcon(HomeReloadIconRotation);
+        AnimateReloadIcon(TitleBarReloadIconRotation);
+        if (ViewModel != null)
+        {
+            await ViewModel.RefreshHomeAsync();
         }
     }
 
-    #region Mood Pills Navigation
+    private async void OnTitleBarReloadClick(object sender, RoutedEventArgs e)
+    {
+        AnimateReloadIcon(TitleBarReloadIconRotation);
+        AnimateReloadIcon(HomeReloadIconRotation);
+        if (ViewModel != null)
+        {
+            await ViewModel.RefreshCurrentViewAsync();
+        }
+    }
+
+    #region Mood Pills Navigation (HorizontalCarousel without nested ScrollViewer)
     private void UpdateMoodPillsNavButtons()
     {
-        if (MoodPillsScrollViewer == null || MoodPillsPrevBtn == null || MoodPillsNextBtn == null) return;
+        if (MoodPillsCarousel == null || MoodPillsPrevBtn == null || MoodPillsNextBtn == null) return;
 
-        bool hasOverflow = MoodPillsScrollViewer.ScrollableWidth > 1.0;
-        if (!hasOverflow)
+        if (!MoodPillsCarousel.HasOverflow)
         {
             MoodPillsPrevBtn.Visibility = Visibility.Collapsed;
             MoodPillsNextBtn.Visibility = Visibility.Collapsed;
@@ -546,54 +594,43 @@ public sealed partial class MainView : UserControl
 
         MoodPillsPrevBtn.Visibility = Visibility.Visible;
         MoodPillsNextBtn.Visibility = Visibility.Visible;
-        MoodPillsPrevBtn.IsEnabled = MoodPillsScrollViewer.HorizontalOffset > 1.0;
-        MoodPillsNextBtn.IsEnabled = MoodPillsScrollViewer.HorizontalOffset < (MoodPillsScrollViewer.ScrollableWidth - 1.0);
+        MoodPillsPrevBtn.IsEnabled = MoodPillsCarousel.CanScrollPrev;
+        MoodPillsNextBtn.IsEnabled = MoodPillsCarousel.CanScrollNext;
     }
 
-    private void OnMoodPillsScrollViewerLoaded(object sender, RoutedEventArgs e)
-    {
-        UpdateMoodPillsNavButtons();
-        MoodPillsScrollViewer?.DispatcherQueue?.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
-        {
-            UpdateMoodPillsNavButtons();
-        });
-    }
-
-    private void OnMoodPillsScrollViewerSizeChanged(object sender, SizeChangedEventArgs e)
+    private void OnMoodPillsCarouselLoaded(object sender, RoutedEventArgs e)
     {
         UpdateMoodPillsNavButtons();
     }
 
-    private void OnMoodPillsScrollViewerViewChanged(object sender, ScrollViewerViewChangedEventArgs e)
+    private void OnMoodPillsCarouselMetricsChanged(object? sender, EventArgs e)
     {
         UpdateMoodPillsNavButtons();
     }
 
     private void OnMoodPillsPrevClick(object sender, RoutedEventArgs e)
     {
-        if (MoodPillsScrollViewer != null)
+        if (MoodPillsCarousel != null)
         {
-            double step = Math.Max(220.0, MoodPillsScrollViewer.ViewportWidth * 0.65);
-            double target = Math.Max(0, MoodPillsScrollViewer.HorizontalOffset - step);
-            MoodPillsScrollViewer.ChangeView(target, null, null, disableAnimation: false);
+            double step = Math.Max(220.0, MoodPillsCarousel.ViewportWidth * 0.65);
+            MoodPillsCarousel.SlideBy(-step);
         }
     }
 
     private void OnMoodPillsNextClick(object sender, RoutedEventArgs e)
     {
-        if (MoodPillsScrollViewer != null)
+        if (MoodPillsCarousel != null)
         {
-            double step = Math.Max(220.0, MoodPillsScrollViewer.ViewportWidth * 0.65);
-            double target = Math.Min(MoodPillsScrollViewer.ScrollableWidth, MoodPillsScrollViewer.HorizontalOffset + step);
-            MoodPillsScrollViewer.ChangeView(target, null, null, disableAnimation: false);
+            double step = Math.Max(220.0, MoodPillsCarousel.ViewportWidth * 0.65);
+            MoodPillsCarousel.SlideBy(step);
         }
     }
     #endregion
 
-    #region Dynamic Home Sections Navigation
-    private void UpdateSectionNavButtons(ScrollViewer sv)
+    #region Dynamic Home Sections Navigation (HorizontalCarousel without nested ScrollViewer)
+    private void UpdateSectionNavButtons(Melodium.Controls.HorizontalCarousel carousel)
     {
-        if (sv?.Parent is Panel sectionPanel)
+        if (carousel?.Parent is Panel sectionPanel)
         {
             foreach (var child in sectionPanel.Children)
             {
@@ -603,17 +640,17 @@ public sealed partial class MainView : UserControl
                     {
                         if (headerChild is StackPanel navPanel && Grid.GetColumn(navPanel) == 1)
                         {
-                            bool hasOverflow = sv.ScrollableWidth > 1.0;
+                            bool hasOverflow = carousel.HasOverflow;
                             navPanel.Visibility = hasOverflow ? Visibility.Visible : Visibility.Collapsed;
                             if (hasOverflow && navPanel.Children.Count >= 2)
                             {
                                 if (navPanel.Children[0] is Button prevBtn)
                                 {
-                                    prevBtn.IsEnabled = sv.HorizontalOffset > 1.0;
+                                    prevBtn.IsEnabled = carousel.CanScrollPrev;
                                 }
                                 if (navPanel.Children[1] is Button nextBtn)
                                 {
-                                    nextBtn.IsEnabled = sv.HorizontalOffset < (sv.ScrollableWidth - 1.0);
+                                    nextBtn.IsEnabled = carousel.CanScrollNext;
                                 }
                             }
                             return;
@@ -624,35 +661,23 @@ public sealed partial class MainView : UserControl
         }
     }
 
-    private void OnSectionScrollViewerLoaded(object sender, RoutedEventArgs e)
+    private void OnSectionCarouselLoaded(object sender, RoutedEventArgs e)
     {
-        if (sender is ScrollViewer sv)
+        if (sender is Melodium.Controls.HorizontalCarousel carousel)
         {
-            UpdateSectionNavButtons(sv);
-            sv.DispatcherQueue?.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
-            {
-                UpdateSectionNavButtons(sv);
-            });
+            UpdateSectionNavButtons(carousel);
         }
     }
 
-    private void OnSectionScrollViewerSizeChanged(object sender, SizeChangedEventArgs e)
+    private void OnSectionCarouselMetricsChanged(object? sender, EventArgs e)
     {
-        if (sender is ScrollViewer sv)
+        if (sender is Melodium.Controls.HorizontalCarousel carousel)
         {
-            UpdateSectionNavButtons(sv);
+            UpdateSectionNavButtons(carousel);
         }
     }
 
-    private void OnSectionScrollViewerViewChanged(object sender, ScrollViewerViewChangedEventArgs e)
-    {
-        if (sender is ScrollViewer sv)
-        {
-            UpdateSectionNavButtons(sv);
-        }
-    }
-
-    private ScrollViewer? FindSectionScrollViewerFromButton(Button btn)
+    private Melodium.Controls.HorizontalCarousel? FindSectionCarouselFromButton(Button btn)
     {
         if (btn?.Parent is FrameworkElement navPanel &&
             navPanel.Parent is FrameworkElement headerGrid &&
@@ -660,9 +685,9 @@ public sealed partial class MainView : UserControl
         {
             foreach (var child in sectionPanel.Children)
             {
-                if (child is ScrollViewer sv)
+                if (child is Melodium.Controls.HorizontalCarousel carousel)
                 {
-                    return sv;
+                    return carousel;
                 }
             }
         }
@@ -673,16 +698,15 @@ public sealed partial class MainView : UserControl
     {
         if (sender is Button btn)
         {
-            var sv = FindSectionScrollViewerFromButton(btn);
-            if (sv != null)
+            var carousel = FindSectionCarouselFromButton(btn);
+            if (carousel != null)
             {
                 double cardStep = 174.0;
-                double step = sv.ViewportWidth > cardStep
-                    ? Math.Max(cardStep, (Math.Floor(sv.ViewportWidth / cardStep) - 1) * cardStep)
+                double step = carousel.ViewportWidth > cardStep
+                    ? Math.Max(cardStep, (Math.Floor(carousel.ViewportWidth / cardStep) - 1) * cardStep)
                     : cardStep * 3;
                 if (step <= 0) step = cardStep * 3;
-                double target = Math.Max(0, sv.HorizontalOffset - step);
-                sv.ChangeView(target, null, null, disableAnimation: false);
+                carousel.SlideBy(-step);
             }
         }
     }
@@ -691,16 +715,15 @@ public sealed partial class MainView : UserControl
     {
         if (sender is Button btn)
         {
-            var sv = FindSectionScrollViewerFromButton(btn);
-            if (sv != null)
+            var carousel = FindSectionCarouselFromButton(btn);
+            if (carousel != null)
             {
                 double cardStep = 174.0;
-                double step = sv.ViewportWidth > cardStep
-                    ? Math.Max(cardStep, (Math.Floor(sv.ViewportWidth / cardStep) - 1) * cardStep)
+                double step = carousel.ViewportWidth > cardStep
+                    ? Math.Max(cardStep, (Math.Floor(carousel.ViewportWidth / cardStep) - 1) * cardStep)
                     : cardStep * 3;
                 if (step <= 0) step = cardStep * 3;
-                double target = Math.Min(sv.ScrollableWidth, sv.HorizontalOffset + step);
-                sv.ChangeView(target, null, null, disableAnimation: false);
+                carousel.SlideBy(step);
             }
         }
     }
@@ -819,6 +842,26 @@ public sealed partial class MainView : UserControl
         }
     }
 
+    private void OnArtistSongCardClick(object sender, RoutedEventArgs e)
+    {
+        var element = sender as FrameworkElement;
+        var song = element?.Tag as SongModel ?? element?.DataContext as SongModel;
+        if (song != null && ViewModel != null)
+        {
+            _ = ViewModel.PlayArtistSongItemCommand.ExecuteAsync(song);
+        }
+    }
+
+    private void OnPlaylistSongCardClick(object sender, RoutedEventArgs e)
+    {
+        var element = sender as FrameworkElement;
+        var song = element?.Tag as SongModel ?? element?.DataContext as SongModel;
+        if (song != null && ViewModel != null)
+        {
+            _ = ViewModel.PlayPlaylistSongItemCommand.ExecuteAsync(song);
+        }
+    }
+
     private void OnPlaylistCardClick(object sender, RoutedEventArgs e)
     {
         var element = sender as FrameworkElement;
@@ -857,7 +900,7 @@ public sealed partial class MainView : UserControl
             case HomeItemType.Album:
                 if (item.Album != null)
                 {
-                    _ = ViewModel.PlayAlbumCommand.ExecuteAsync(item.Album);
+                    _ = ViewModel.OpenAlbumCommand.ExecuteAsync(item.Album);
                 }
                 break;
             case HomeItemType.Artist:
@@ -928,13 +971,24 @@ public sealed partial class MainView : UserControl
         }
     }
 
+    private void OnHomeItemOpenArtistClick(object sender, RoutedEventArgs e)
+    {
+        var item = (sender as FrameworkElement)?.Tag as HomeItemModel
+                ?? (sender as FrameworkElement)?.DataContext as HomeItemModel
+                ?? (sender as MenuFlyoutItem)?.CommandParameter as HomeItemModel;
+        if (item?.Song != null && ViewModel != null)
+        {
+            _ = ViewModel.OpenArtistCommand.ExecuteAsync(item.Song);
+        }
+    }
+
     private void OnAlbumCardClick(object sender, RoutedEventArgs e)
     {
         var element = sender as FrameworkElement;
         var album = element?.Tag as AlbumModel ?? element?.DataContext as AlbumModel;
         if (album != null && ViewModel != null)
         {
-            _ = ViewModel.PlayAlbumCommand.ExecuteAsync(album);
+            _ = ViewModel.OpenAlbumCommand.ExecuteAsync(album);
         }
     }
 
@@ -945,6 +999,52 @@ public sealed partial class MainView : UserControl
         if (artist != null && ViewModel != null)
         {
             _ = ViewModel.OpenArtistCommand.ExecuteAsync(artist);
+        }
+    }
+
+    private void OnRecapPeriodClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement fe && fe.Tag is string period && ViewModel != null)
+        {
+            ViewModel.SelectRecapPeriodCommand.Execute(period);
+        }
+    }
+
+    private void OnRecapArtistClick(object sender, RoutedEventArgs e)
+    {
+        var stat = (sender as FrameworkElement)?.Tag as RecapArtistStat
+                ?? (sender as FrameworkElement)?.DataContext as RecapArtistStat;
+        if (stat != null && ViewModel != null)
+        {
+            _ = ViewModel.OpenArtistCommand.ExecuteAsync(stat.ToArtistModel());
+        }
+    }
+
+    private void OnRecapSongClick(object sender, RoutedEventArgs e)
+    {
+        var stat = (sender as FrameworkElement)?.Tag as RecapSongStat
+                ?? (sender as FrameworkElement)?.DataContext as RecapSongStat;
+        if (stat?.Song != null && ViewModel != null)
+        {
+            _ = ViewModel.PlaySongCommand.ExecuteAsync(stat.Song);
+        }
+    }
+
+    private void OnCastFlyoutOpening(object sender, object e)
+    {
+        if (ViewModel != null && !ViewModel.IsCastScanning && !ViewModel.IsCasting)
+        {
+            _ = ViewModel.ScanCastDevicesCommand.ExecuteAsync(null);
+        }
+    }
+
+    private void OnCastDeviceClick(object sender, RoutedEventArgs e)
+    {
+        var device = (sender as FrameworkElement)?.Tag as CastDeviceModel
+                  ?? (sender as FrameworkElement)?.DataContext as CastDeviceModel;
+        if (device != null && ViewModel != null)
+        {
+            _ = ViewModel.ConnectCastDeviceCommand.ExecuteAsync(device);
         }
     }
 

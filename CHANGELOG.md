@@ -3,10 +3,43 @@
 All notable changes to **Melodium** are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
+## [2.0.0] – 2026-10-27
+
+### 🔄 Home Screen Refresh & Navigation Polish
+- **Dedicated Arrow-Only Carousel Navigation**:
+  - Completely removed mouse wheel scrolling from horizontal music sections (such as *Poslechnout znovu*). Carousel cards can now be navigated strictly via the `<` and `>` arrow buttons in the header.
+  - Rolling the mouse wheel over horizontal sections now smoothly and reliably scrolls the entire home page vertically without hitching or accidental horizontal displacement.
+- **Home Screen Reload Experience**:
+  - Added an elegant circular reload button (`&#xE72C;`) integrated directly into the Quick Mood Filter bar, styled with Windows 11 Fluent hover glow and a smooth 360° rotation animation on click.
+  - Added a global reload button in the top TitleBar next to the Back button.
+  - Added support for the standard **F5** keyboard shortcut and clicking the active "Domů" tile in the navigation rail to instantly refresh recommendations and mood filters.
+
+---
 
 ## [1.9.0] – 2026-10-22
 
+### 📚 Library Synchronization & Complete Content Loading
+- **Auto-Refresh on Track Interactions**:
+  - The library now automatically synchronizes in the background whenever you interact with songs (liking or unliking a track, disliking, adding a song to a playlist, creating a new playlist, or removing songs from a playlist).
+  - Fast, immediate local UI feedback combined with silent background server re-sync (`RefreshLibrarySilentlyAsync`) ensures your library tabs (Playlists, Liked Songs, Albums, Artists) are always up to date.
+- **Full Library Loading via Continuation Tokens**:
+  - Resolved an issue where YouTube Music accounts with large collections were truncated to only the first 25–100 items.
+  - Implemented full Innertube continuation token pagination across playlists, liked tracks (`VLLM`), saved albums (`FEmusic_liked_albums`), and subscribed artists (`FEmusic_library_corpus_artists`), retrieving complete libraries without item loss.
+- **Manual Refresh Button**:
+  - Added a dedicated refresh button in the Library header to allow instant on-demand synchronization at any time.
+
+### 🎨 Scrollbar-Free Navigation & Overflow Arrows (Home Screen)
+- **Scrollbar-Free Clean Design**:
+  - Removed clunky horizontal scrollbars from the home screen (`Quick Mood Pills` and dynamic music sections) for a clean, modern interface.
+- **Overflow Navigation Arrows**:
+  - Added dedicated navigation arrow buttons (`<` and `>`) styled to Windows 11 Fluent guidelines that automatically appear whenever content overflows the viewport and gracefully disable when reaching either end.
+  - Fluid animated horizontal card and mood pill pagination aligned to card boundaries.
+- **Reliable Smooth Page Scrolling**:
+  - Fixed an issue where vertical page scrolling would occasionally hitch, freeze, or get stuck when hovering over horizontal rows. Normal mouse wheel scrolling now smoothly navigates the home page without interruption, while horizontal scrolling is handled via arrows and Shift + Wheel.
+
 ### 🔊 Audio & Volume Control
+- **Master Volume Attenuation (-30%)**:
+  - Balanced audio output levels across the entire application by scaling master gain down by 30% (factor 0.70x). This eliminates excessively loud, unattenuated playback and ensures comfortable listening across all volume levels (from low levels up to 100%).
 - **Volume Slider Percentage Tooltips**:
   - The thumb tooltip displayed when dragging or adjusting the volume slider in both the bottom player bar and the fullscreen overlay now presents the volume as an exact percentage (e.g. `75 %`) instead of raw decimals.
 - **Mouse Wheel Volume Scrolling**:
@@ -14,6 +47,10 @@ All notable changes to **Melodium** are documented in this file. The format is b
   - Fullscreen player support: adjust volume with the mouse wheel directly over the fullscreen volume slider, mute button, or anywhere across the large album artwork.
   - Precise volume increments per wheel notch with smooth clamping between 0% and 100%.
   - **Fullscreen Volume OSD**: Scrolling over the album art or controls displays a sleek on-screen volume pill indicating the current percentage and mute state, which automatically fades out after adjustment.
+
+---
+
+## [1.8.0] – 2026-10-22
 
 ### 🎮 Discord Rich Presence
 - **Dynamic Track Status & Track Elapsed Timer**:
@@ -26,21 +63,13 @@ All notable changes to **Melodium** are documented in this file. The format is b
 - **Single-Instance Application**:
   - Melodium now runs strictly as a single instance across the entire system. Attempting to launch a second instance automatically restores and brings the existing instance (even if hidden in the tray or minimized) to the foreground with active focus.
 
-### 🎨 Fluent Navigation & Home Screen Experience
-- **Scrollbar-Free Clean Design & Overflow Navigation Arrows**:
-  - Removed clunky horizontal scrollbars from the home screen (`Quick Mood Pills` and dynamic music sections) for a clean, modern interface.
-  - Added dedicated navigation arrow buttons (`<` and `>`) styled to Windows 11 Fluent guidelines that automatically appear whenever content overflows the viewport and gracefully disable when reaching either end.
-  - Fluid animated horizontal card and mood pill pagination aligned to card boundaries.
-- **Reliable Smooth Page Scrolling**:
-  - Fixed an issue where vertical page scrolling would occasionally hitch, freeze, or get stuck when hovering over horizontal rows. Normal mouse wheel scrolling now smoothly navigates the home page without interruption, while horizontal scrolling is handled via arrows and Shift + Wheel.
+### 🎨 Fluent Transitions & Animations
 - **Natural Deceleration Transitions (`CircleEase.EaseOut`)**:
   - Upgraded carousel transitions with hardware-accelerated circular deceleration curves for instantaneous response and velvety smooth stops.
   - Smooth slide and crossfade animations for Homepage Hero Spotlight carousel, Trending Songs, and Trending Albums pagination.
   - Fluid open and close transitions for the fullscreen player overlay.
 
----
-
-## [1.8.0] – 2026-10-08
+### 🚀 Update Experience & Changelog
 - **Scrollable Changelog / Release Notes**:
   - When an update with extensive release notes is available, the changelog is now displayed inside a smoothly scrollable `ScrollViewer` container.
   - Users can easily scroll through long release notes both in the Settings view and directly within the top update notification banner (InfoBar).
@@ -110,3 +139,4 @@ All notable changes to **Melodium** are documented in this file. The format is b
 - Hybrid audio engine with instant disk caching for 0ms latency on repeated plays.
 - Intelligent background prefetching for the next track in the queue.
 - Infinite Radio (Autoplay) when reaching the end of the active queue.
+

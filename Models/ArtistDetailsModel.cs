@@ -12,4 +12,6 @@ public class ArtistDetailsModel
     public ObservableCollection<SongModel> TopSongs { get; } = new();
     public ObservableCollection<AlbumModel> Albums { get; } = new();
     public ObservableCollection<AlbumModel> Singles { get; } = new();
+    public ObservableCollection<ArtistModel> RelatedArtists { get; } = new();
+    public ObservableCollection<PlaylistModel> FeaturedPlaylists { get; } = new();
 }

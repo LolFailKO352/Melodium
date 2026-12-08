@@ -40,7 +40,13 @@ public partial class App : Application
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
         var services = new ServiceCollection();
+        services.AddSingleton<WebViewAuthService>();
         services.AddSingleton<MelodiumService>();
+        services.AddSingleton<PlaybackTelemetryService>();
+        services.AddSingleton<RecapStatsService>();
+        services.AddSingleton<LocalCastMediaServer>();
+        services.AddSingleton<GoogleCastService>();
+        services.AddSingleton<YouTubeLoungeReceiverService>();
         services.AddSingleton<IAudioService, WindowsAudioService>();
         services.AddSingleton<TranslationService>();
         services.AddSingleton<DiscordRpcService>();
@@ -93,6 +99,11 @@ public partial class App : Application
 
         void CleanupAndExit()
         {
+            try { Services?.GetService<PlaybackTelemetryService>()?.FlushOnAppExit(); } catch { }
+            try { Services?.GetService<RecapStatsService>()?.CommitCurrentSession(); } catch { }
+            try { Services?.GetService<GoogleCastService>()?.Dispose(); } catch { }
+            try { Services?.GetService<LocalCastMediaServer>()?.Dispose(); } catch { }
+            try { Services?.GetService<YouTubeLoungeReceiverService>()?.Dispose(); } catch { }
             try { Services?.GetService<MainViewModel>()?.SavePlaybackSession(); } catch { }
             try { (Services?.GetService<IAudioService>() as IDisposable)?.Dispose(); } catch { }
             try { Services?.GetService<DiscordRpcService>()?.Dispose(); } catch { }
