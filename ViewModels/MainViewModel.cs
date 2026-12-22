@@ -138,6 +138,26 @@ public partial class MainViewModel : ObservableObject
         Preferences.Default.Set("IsCloseToTrayEnabled", value);
     }
 
+    // 0 = Navigace (Zpět / Vpřed), 1 = Přepínání skladeb (Předchozí / Další), 2 = Vypnuto
+    [ObservableProperty] public partial int MouseSideButtonMode { get; set; } = 0;
+    [ObservableProperty] public partial string TextForward { get; set; } = "Forward";
+    [ObservableProperty] public partial string TextMouseSideButtons { get; set; } = "Mouse side buttons";
+    [ObservableProperty] public partial string TextMouseSideButtonsDesc { get; set; } = "Choose what the mouse Back and Forward side buttons do inside Melodium.";
+    [ObservableProperty] public partial string TextMouseSideButtonsNavigation { get; set; } = "Navigation (Back / Forward)";
+    [ObservableProperty] public partial string TextMouseSideButtonsPlayback { get; set; } = "Track control (Previous / Next track)";
+    [ObservableProperty] public partial string TextMouseSideButtonsDisabled { get; set; } = "Disabled";
+
+    partial void OnMouseSideButtonModeChanged(int value)
+    {
+        int clamped = Math.Clamp(value, 0, 2);
+        if (clamped != value)
+        {
+            MouseSideButtonMode = clamped;
+            return;
+        }
+        Preferences.Default.Set("MouseSideButtonMode", clamped);
+    }
+
     [ObservableProperty] public partial bool IsGoogleTelemetryEnabled { get; set; } = true;
     [ObservableProperty] public partial string GoogleTelemetryStatusText { get; set; } = "Google Recap & Historie: Aktivní";
 
@@ -248,7 +268,7 @@ public partial class MainViewModel : ObservableObject
     // --- Aktualizace aplikace ---
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(AppVersionDisplay))]
-    public partial string CurrentAppVersion { get; set; } = "2.0.1";
+    public partial string CurrentAppVersion { get; set; } = "2.1.0";
 
     public string AppVersionDisplay => $"Version {CurrentAppVersion} (Windows App SDK)";
 
@@ -417,6 +437,7 @@ public partial class MainViewModel : ObservableObject
             }
 
             RefreshMoodFiltersForLanguage();
+            OnPropertyChanged(nameof(FullScreenToggleTooltip));
         });
     }
 
@@ -435,12 +456,51 @@ public partial class MainViewModel : ObservableObject
 
     // Přehrávač
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(FullScreenToggleGlyph))]
+    [NotifyPropertyChangedFor(nameof(FullScreenToggleTooltip))]
+    [NotifyPropertyChangedFor(nameof(IsFullScreenQueueActive))]
+    [NotifyPropertyChangedFor(nameof(IsFullScreenLyricsActive))]
     public partial bool IsFullScreenPlayerVisible { get; set; }
+
+    public string FullScreenToggleGlyph => IsFullScreenPlayerVisible ? "\uE73F" : "\uE740";
+    public string FullScreenToggleTooltip => IsFullScreenPlayerVisible ? Loc.Instance.TextCloseFullScreen : Loc.Instance.TextFullScreen;
+    public bool IsFullScreenQueueActive => IsFullScreenPlayerVisible && !IsKaraokeMode;
+    public bool IsFullScreenLyricsActive => IsFullScreenPlayerVisible && IsKaraokeMode;
 
     [RelayCommand]
     private void ToggleFullScreenPlayer()
     {
         IsFullScreenPlayerVisible = !IsFullScreenPlayerVisible;
+    }
+
+    [RelayCommand]
+    private void ToggleFullScreenQueue()
+    {
+        if (IsFullScreenPlayerVisible && !IsKaraokeMode)
+        {
+            IsFullScreenPlayerVisible = false;
+            return;
+        }
+
+        IsKaraokeMode = false;
+        IsFullScreenPlayerVisible = true;
+    }
+
+    [RelayCommand]
+    private async Task ToggleFullScreenLyricsAsync()
+    {
+        if (IsFullScreenPlayerVisible && IsKaraokeMode)
+        {
+            IsFullScreenPlayerVisible = false;
+            return;
+        }
+
+        IsKaraokeMode = true;
+        IsFullScreenPlayerVisible = true;
+        if (LyricsLines.Count == 0 && CurrentSong != null)
+        {
+            await LoadLyricsForCurrentSongAsync();
+        }
     }
 
     [RelayCommand]
@@ -724,7 +784,7 @@ public partial class MainViewModel : ObservableObject
     {
         _audioService.Volume = (float)value;
         _telemetryService?.SetVolume(value);
-        VolumePercentageText = $"{(int)(value * 100)} %";
+        VolumePercentageText = $"{(int)Math.Round(value * 100)} %";
 
         if (IsCasting && _castService != null && (DateTime.UtcNow - _lastCastVolumeSendUtc).TotalMilliseconds >= 120)
         {
@@ -818,7 +878,25 @@ public partial class MainViewModel : ObservableObject
     [ObservableProperty]
     public partial bool IsSearchingSongsToAdd { get; set; }
 
-    private string? _previousView;
+    private sealed record NavigationHistoryEntry(
+        string ViewName,
+        string? ArtistId = null,
+        string? ArtistName = null,
+        ArtistDetailsModel? ArtistSnapshot = null,
+        PlaylistModel? Playlist = null,
+        List<SongModel>? PlaylistSongsSnapshot = null,
+        string? SearchQuery = null);
+
+    private const int MaxNavigationHistoryDepth = 50;
+    private readonly List<NavigationHistoryEntry> _backStack = new();
+    private readonly List<NavigationHistoryEntry> _forwardStack = new();
+    private string? _lastNavigatedSearchQuery;
+
+    [ObservableProperty]
+    public partial bool CanGoBack { get; set; }
+
+    [ObservableProperty]
+    public partial bool CanGoForward { get; set; }
     public ObservableCollection<HomeSectionModel> HomeSections { get; } = new();
 
     [ObservableProperty]
@@ -914,6 +992,8 @@ public partial class MainViewModel : ObservableObject
     [ObservableProperty] public partial ObservableCollection<PlaylistModel> SearchResultsPlaylists { get; set; } = new();
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsFullScreenQueueActive))]
+    [NotifyPropertyChangedFor(nameof(IsFullScreenLyricsActive))]
     public partial bool IsKaraokeMode { get; set; }
 
     [ObservableProperty]
@@ -1162,6 +1242,7 @@ public partial class MainViewModel : ObservableObject
         // 2. Inicializace Discord RPC se znalostí již obnovené relace
         IsDiscordRpcEnabled = Preferences.Default.Get("IsDiscordRpcEnabled", false);
         IsCloseToTrayEnabled = Preferences.Default.Get("IsCloseToTrayEnabled", false);
+        MouseSideButtonMode = Math.Clamp(Preferences.Default.Get("MouseSideButtonMode", 0), 0, 2);
         _discordRpcService.HandleSettingsChanged();
 
         _audioService.Volume = (float)Volume;
@@ -1446,12 +1527,146 @@ public partial class MainViewModel : ObservableObject
         });
     }
 
+    private NavigationHistoryEntry CaptureCurrentNavigationEntry()
+    {
+        return CurrentView switch
+        {
+            "Artist" => new NavigationHistoryEntry(
+                "Artist",
+                ArtistId: CurrentArtist?.Id,
+                ArtistName: CurrentArtist?.Name,
+                ArtistSnapshot: !IsArtistLoading ? CurrentArtist : null),
+            "Playlist" => new NavigationHistoryEntry(
+                "Playlist",
+                Playlist: CurrentPlaylist,
+                PlaylistSongsSnapshot: !IsPlaylistLoading && CurrentPlaylistSongs.Count > 0
+                    ? CurrentPlaylistSongs.ToList()
+                    : null),
+            "Search" => new NavigationHistoryEntry(
+                "Search",
+                SearchQuery: string.IsNullOrWhiteSpace(SearchQuery) ? _lastNavigatedSearchQuery : SearchQuery.Trim()),
+            _ => new NavigationHistoryEntry(CurrentView)
+        };
+    }
+
+    private void PushCurrentToBackStack()
+    {
+        var entry = CaptureCurrentNavigationEntry();
+        _backStack.Add(entry);
+        if (_backStack.Count > MaxNavigationHistoryDepth)
+        {
+            _backStack.RemoveAt(0);
+        }
+        _forwardStack.Clear();
+        UpdateNavigationHistoryState();
+    }
+
+    private void ClearNavigationHistory()
+    {
+        _backStack.Clear();
+        _forwardStack.Clear();
+        UpdateNavigationHistoryState();
+    }
+
+    private void UpdateNavigationHistoryState()
+    {
+        CanGoBack = _backStack.Count > 0;
+        CanGoForward = _forwardStack.Count > 0;
+    }
+
+    private void RestoreNavigationEntry(NavigationHistoryEntry entry)
+    {
+        if (entry.ViewName == "Artist")
+        {
+            if (entry.ArtistSnapshot != null)
+            {
+                CurrentArtist = entry.ArtistSnapshot;
+                CurrentView = "Artist";
+                IsArtistLoading = false;
+                OnPropertyChanged(nameof(HasArtistAlbums));
+                OnPropertyChanged(nameof(HasArtistSingles));
+                OnPropertyChanged(nameof(HasArtistRelatedArtists));
+                OnPropertyChanged(nameof(HasArtistFeaturedPlaylists));
+            }
+            else if (!string.IsNullOrWhiteSpace(entry.ArtistId) || !string.IsNullOrWhiteSpace(entry.ArtistName))
+            {
+                _ = OpenArtistInternalAsync(entry.ArtistId, entry.ArtistName, recordHistory: false);
+            }
+            else
+            {
+                CurrentView = "Home";
+            }
+            return;
+        }
+
+        if (entry.ViewName == "Playlist")
+        {
+            if (entry.Playlist != null && entry.PlaylistSongsSnapshot != null)
+            {
+                CurrentPlaylist = entry.Playlist;
+                CurrentPlaylistSongs.Clear();
+                foreach (var song in entry.PlaylistSongsSnapshot)
+                {
+                    CurrentPlaylistSongs.Add(song);
+                }
+                CurrentView = "Playlist";
+                IsPlaylistLoading = false;
+                UpdateEditablePlaylists();
+            }
+            else if (entry.Playlist != null)
+            {
+                _ = OpenPlaylistInternalAsync(entry.Playlist, recordHistory: false);
+            }
+            else
+            {
+                CurrentView = "Library";
+            }
+            return;
+        }
+
+        if (entry.ViewName == "Search")
+        {
+            string? targetQuery = entry.SearchQuery;
+            if (!string.IsNullOrWhiteSpace(targetQuery))
+            {
+                bool needsReload = !string.Equals(SearchQuery?.Trim(), targetQuery, StringComparison.OrdinalIgnoreCase)
+                    || (!HasSongResults && !HasAlbumResults && !HasArtistResults && !HasPlaylistResults);
+                SearchQuery = targetQuery;
+                _lastNavigatedSearchQuery = targetQuery;
+                CurrentView = "Search";
+                if (needsReload)
+                {
+                    _ = PerformSearchInternalAsync(recordHistory: false);
+                }
+            }
+            else
+            {
+                CurrentView = "Search";
+            }
+            return;
+        }
+
+        CurrentView = entry.ViewName;
+        if (entry.ViewName == "Explore")
+        {
+            _ = LoadExploreDataAsync();
+        }
+        else if (entry.ViewName == "Library")
+        {
+            _ = LoadLibraryAsync();
+        }
+        else if (entry.ViewName == "Profile")
+        {
+            _ = LoadUserProfileAsync();
+        }
+    }
+
     [RelayCommand]
     private void Navigate(string viewName)
     {
-        if (CurrentView != viewName && CurrentView != "Artist" && CurrentView != "Playlist")
+        if (CurrentView != viewName)
         {
-            _previousView = CurrentView;
+            PushCurrentToBackStack();
         }
         CurrentView = viewName;
 
@@ -1472,7 +1687,93 @@ public partial class MainViewModel : ObservableObject
     [RelayCommand]
     public void GoBack()
     {
-        CurrentView = !string.IsNullOrEmpty(_previousView) ? _previousView : "Home";
+        if (_backStack.Count == 0)
+        {
+            if (CurrentView != "Home")
+            {
+                CurrentView = "Home";
+            }
+            UpdateNavigationHistoryState();
+            return;
+        }
+
+        var current = CaptureCurrentNavigationEntry();
+        var target = _backStack[^1];
+        _backStack.RemoveAt(_backStack.Count - 1);
+
+        _forwardStack.Add(current);
+        if (_forwardStack.Count > MaxNavigationHistoryDepth)
+        {
+            _forwardStack.RemoveAt(0);
+        }
+
+        RestoreNavigationEntry(target);
+        UpdateNavigationHistoryState();
+    }
+
+    [RelayCommand]
+    public void GoForward()
+    {
+        if (_forwardStack.Count == 0)
+        {
+            UpdateNavigationHistoryState();
+            return;
+        }
+
+        var current = CaptureCurrentNavigationEntry();
+        var target = _forwardStack[^1];
+        _forwardStack.RemoveAt(_forwardStack.Count - 1);
+
+        _backStack.Add(current);
+        if (_backStack.Count > MaxNavigationHistoryDepth)
+        {
+            _backStack.RemoveAt(0);
+        }
+
+        RestoreNavigationEntry(target);
+        UpdateNavigationHistoryState();
+    }
+
+    public bool HandleMouseSideButton(bool isForward)
+    {
+        switch (MouseSideButtonMode)
+        {
+            case 0: // Navigace (Zpět / Vpřed)
+                if (!isForward)
+                {
+                    if (IsFullScreenPlayerVisible)
+                    {
+                        IsFullScreenPlayerVisible = false;
+                        return true;
+                    }
+                    if (CanGoBack)
+                    {
+                        GoBack();
+                    }
+                }
+                else
+                {
+                    if (!IsFullScreenPlayerVisible && CanGoForward)
+                    {
+                        GoForward();
+                    }
+                }
+                return true;
+
+            case 1: // Ovládání přehrávání (Předchozí / Další skladba)
+                if (isForward)
+                {
+                    _ = PlayNextSongAsync();
+                }
+                else
+                {
+                    _ = PlayPreviousSongAsync();
+                }
+                return true;
+
+            default: // 2 = Vypnuto
+                return false;
+        }
     }
 
     [RelayCommand]
@@ -1524,11 +1825,21 @@ public partial class MainViewModel : ObservableObject
             return;
         }
 
+        await OpenArtistInternalAsync(artistId, artistName, recordHistory: true);
+    }
+
+    private async Task OpenArtistInternalAsync(string? artistId, string? artistName, bool recordHistory)
+    {
         MainThread.BeginInvokeOnMainThread(() =>
         {
-            if (CurrentView != "Artist")
+            bool isSameArtist = CurrentView == "Artist"
+                && CurrentArtist != null
+                && ((!string.IsNullOrWhiteSpace(artistId) && string.Equals(CurrentArtist.Id, artistId, StringComparison.Ordinal))
+                    || (string.IsNullOrWhiteSpace(artistId) && !string.IsNullOrWhiteSpace(artistName) && string.Equals(CurrentArtist.Name, artistName, StringComparison.OrdinalIgnoreCase)));
+
+            if (recordHistory && !isSameArtist)
             {
-                _previousView = CurrentView;
+                PushCurrentToBackStack();
             }
 
             CurrentArtist = new ArtistDetailsModel
@@ -1639,10 +1950,25 @@ public partial class MainViewModel : ObservableObject
     [RelayCommand]
     private async Task PerformSearchAsync()
     {
+        await PerformSearchInternalAsync(recordHistory: true);
+    }
+
+    private async Task PerformSearchInternalAsync(bool recordHistory)
+    {
         if (string.IsNullOrWhiteSpace(SearchQuery)) return;
 
         string query = SearchQuery.Trim();
-        CurrentView = "Search";
+        _lastNavigatedSearchQuery = query;
+
+        MainThread.BeginInvokeOnMainThread(() =>
+        {
+            if (recordHistory && CurrentView != "Search")
+            {
+                PushCurrentToBackStack();
+            }
+            CurrentView = "Search";
+        });
+
         IsBusy = true;
         StatusMessage = $"Vyhledávám: {query}...";
 
@@ -1894,11 +2220,20 @@ public partial class MainViewModel : ObservableObject
 
         if (playlist == null) return;
 
+        await OpenPlaylistInternalAsync(playlist, recordHistory: true);
+    }
+
+    private async Task OpenPlaylistInternalAsync(PlaylistModel playlist, bool recordHistory)
+    {
         MainThread.BeginInvokeOnMainThread(() =>
         {
-            if (CurrentView != "Playlist")
+            bool isSamePlaylist = CurrentView == "Playlist"
+                && CurrentPlaylist != null
+                && string.Equals(CurrentPlaylist.Id, playlist.Id, StringComparison.Ordinal);
+
+            if (recordHistory && !isSamePlaylist)
             {
-                _previousView = CurrentView;
+                PushCurrentToBackStack();
             }
 
             CurrentView = "Playlist";
@@ -1968,7 +2303,15 @@ public partial class MainViewModel : ObservableObject
     [RelayCommand]
     public void ClosePlaylist()
     {
-        CurrentView = !string.IsNullOrEmpty(_previousView) ? _previousView : "Library";
+        if (_backStack.Count > 0)
+        {
+            GoBack();
+        }
+        else
+        {
+            CurrentView = "Library";
+            UpdateNavigationHistoryState();
+        }
     }
 
     [RelayCommand]
@@ -3726,6 +4069,7 @@ public partial class MainViewModel : ObservableObject
             IsPlaying = false;
 
             StatusMessage = "Uživatel byl odhlášen.";
+            ClearNavigationHistory();
             CurrentView = "Home";
         });
     }
@@ -4182,11 +4526,11 @@ public partial class MainViewModel : ObservableObject
         }
         else if (CurrentView == "Artist" && CurrentArtist != null)
         {
-            await OpenArtistAsync(new ArtistModel { Id = CurrentArtist.Id, Name = CurrentArtist.Name });
+            await OpenArtistInternalAsync(CurrentArtist.Id, CurrentArtist.Name, recordHistory: false);
         }
         else if (CurrentView == "Playlist" && CurrentPlaylist != null)
         {
-            await OpenPlaylistAsync(CurrentPlaylist);
+            await OpenPlaylistInternalAsync(CurrentPlaylist, recordHistory: false);
         }
         else
         {

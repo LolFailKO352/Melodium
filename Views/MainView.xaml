@@ -495,14 +495,21 @@
         <!-- Custom TitleBar with Centered Search, Navigation Back & Profile (Microsoft Store Style) -->
         <Grid Grid.Row="0" x:Name="AppTitleBar" Height="48" Background="Transparent" ColumnDefinitions="Auto, *, Auto">
             
-            <!-- Left: Back Navigation Button, Refresh Button & Brand Badge -->
+            <!-- Left: Back & Forward Navigation Buttons, Refresh Button & Brand Badge -->
             <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="12,0,12,0" Spacing="6">
                 <Button x:Name="TitleBarBackButton"
                         Style="{StaticResource TitleBarIconButtonStyle}"
                         Click="OnTitleBarBackClick"
-                        ToolTipService.ToolTip="Zpět"
-                        IsEnabled="False">
+                        ToolTipService.ToolTip="{x:Bind ViewModel.TextBack, Mode=OneWay}"
+                        IsEnabled="{x:Bind ViewModel.CanGoBack, Mode=OneWay}">
                     <FontIcon Glyph="&#xE72B;" FontSize="12" Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                </Button>
+                <Button x:Name="TitleBarForwardButton"
+                        Style="{StaticResource TitleBarIconButtonStyle}"
+                        Click="OnTitleBarForwardClick"
+                        ToolTipService.ToolTip="{x:Bind ViewModel.TextForward, Mode=OneWay}"
+                        IsEnabled="{x:Bind ViewModel.CanGoForward, Mode=OneWay}">
+                    <FontIcon Glyph="&#xE72A;" FontSize="12" Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
                 </Button>
                 <Button x:Name="TitleBarReloadButton"
                         Style="{StaticResource TitleBarIconButtonStyle}"
@@ -1998,6 +2005,24 @@
                                     </Grid>
                                 </Border>
 
+                                <!-- Mouse Side Buttons Card -->
+                                <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="8" Padding="20">
+                                    <StackPanel Spacing="12">
+                                        <StackPanel Spacing="4">
+                                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                                <FontIcon Glyph="&#xE962;" FontSize="15" Foreground="{StaticResource MelodiumAccentBrush}" />
+                                                <TextBlock Text="{x:Bind ViewModel.TextMouseSideButtons, Mode=OneWay}" FontSize="16" FontWeight="SemiBold" />
+                                            </StackPanel>
+                                            <TextBlock Text="{x:Bind ViewModel.TextMouseSideButtonsDesc, Mode=OneWay}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" FontSize="12" TextWrapping="Wrap" />
+                                        </StackPanel>
+                                        <ComboBox SelectedIndex="{x:Bind ViewModel.MouseSideButtonMode, Mode=TwoWay}" MinWidth="300">
+                                            <ComboBoxItem Content="{x:Bind ViewModel.TextMouseSideButtonsNavigation, Mode=OneWay}" />
+                                            <ComboBoxItem Content="{x:Bind ViewModel.TextMouseSideButtonsPlayback, Mode=OneWay}" />
+                                            <ComboBoxItem Content="{x:Bind ViewModel.TextMouseSideButtonsDisabled, Mode=OneWay}" />
+                                        </ComboBox>
+                                    </StackPanel>
+                                </Border>
+
                                 <!-- Google Recap, Watchtime & Continuity Sync Card -->
                                 <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="8" Padding="20">
                                     <StackPanel Spacing="10">
@@ -2975,8 +3000,9 @@
                 </Grid>
         </Grid>
 
-        <!-- Bottom Section: Native Modern Docked Player Bar -->
+        <!-- Bottom Section: Native Modern Docked Player Bar (shared for normal & fullscreen views) -->
         <Grid Grid.Row="2"
+              Canvas.ZIndex="20"
               Height="90"
               Margin="0"
               Background="{ThemeResource LayerFillColorDefaultBrush}"
@@ -2985,7 +3011,7 @@
               CornerRadius="0"
               Padding="20,8">
             
-            <Grid ColumnDefinitions="330, *, 290">
+            <Grid ColumnDefinitions="330, *, 330">
                 
                 <!-- Left: Current Song Info & Like/Dislike -->
                 <Grid Grid.Column="0" ColumnDefinitions="Auto, *, Auto" VerticalAlignment="Center" Visibility="{x:Bind ViewModel.IsCurrentSongNotNull, Mode=OneWay, Converter={StaticResource BoolToVis}}">
@@ -3099,8 +3125,28 @@
                     </Grid>
                 </StackPanel>
 
-                <!-- Right: Cast, Volume & Fullscreen Button -->
-                <StackPanel Grid.Column="2" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Spacing="8">
+                <!-- Right: Queue, Lyrics, Cast, Volume & Fullscreen Button -->
+                <StackPanel Grid.Column="2" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Spacing="6">
+                    <!-- Queue Button (opens/toggles fullscreen player on Queue tab) -->
+                    <Button Command="{x:Bind ViewModel.ToggleFullScreenQueueCommand}"
+                            Width="34" Height="34" CornerRadius="17" Padding="0"
+                            Background="{x:Bind ViewModel.IsFullScreenQueueActive, Mode=OneWay, Converter={StaticResource BoolToLyricBg}}"
+                            BorderBrush="{x:Bind ViewModel.IsFullScreenQueueActive, Mode=OneWay, Converter={StaticResource BoolToLyricBorder}}"
+                            BorderThickness="{x:Bind ViewModel.IsFullScreenQueueActive, Mode=OneWay, Converter={StaticResource BoolToLyricBorderThick}}"
+                            ToolTipService.ToolTip="{x:Bind ViewModel.QueueCountText, Mode=OneWay}">
+                        <FontIcon Glyph="&#xE8D6;" FontSize="14" Foreground="{x:Bind ViewModel.IsFullScreenQueueActive, Mode=OneWay, Converter={StaticResource BoolToLyricBrush}}" />
+                    </Button>
+
+                    <!-- Lyrics Button (opens/toggles fullscreen player on Lyrics tab) -->
+                    <Button Command="{x:Bind ViewModel.ToggleFullScreenLyricsCommand}"
+                            Width="34" Height="34" CornerRadius="17" Padding="0"
+                            Background="{x:Bind ViewModel.IsFullScreenLyricsActive, Mode=OneWay, Converter={StaticResource BoolToLyricBg}}"
+                            BorderBrush="{x:Bind ViewModel.IsFullScreenLyricsActive, Mode=OneWay, Converter={StaticResource BoolToLyricBorder}}"
+                            BorderThickness="{x:Bind ViewModel.IsFullScreenLyricsActive, Mode=OneWay, Converter={StaticResource BoolToLyricBorderThick}}"
+                            ToolTipService.ToolTip="{x:Bind services:Loc.Instance.TextLyrics, Mode=OneWay}">
+                        <FontIcon Glyph="&#xE720;" FontSize="14" Foreground="{x:Bind ViewModel.IsFullScreenLyricsActive, Mode=OneWay, Converter={StaticResource BoolToLyricBrush}}" />
+                    </Button>
+
                     <!-- Google Cast & Phone Remote Control Button -->
                     <Button x:Name="BottomCastButton"
                             Width="36" Height="36" CornerRadius="18" Padding="0"
@@ -3234,34 +3280,38 @@
                         <FontIcon Glyph="&#xEC15;" FontSize="15" Foreground="{x:Bind ViewModel.IsCasting, Mode=OneWay, Converter={StaticResource BoolToLyricBrush}}" />
                     </Button>
 
-                    <Button x:Name="BottomVolumeMuteButton"
-                            Command="{x:Bind ViewModel.ToggleMuteCommand}"
-                            Width="32" Height="32" CornerRadius="16" Padding="0"
-                            Background="Transparent" BorderBrush="Transparent"
-                            ToolTipService.ToolTip="{x:Bind services:Loc.Instance.TextMute, Mode=OneWay}">
-                        <FontIcon Glyph="{x:Bind ViewModel.VolumeGlyph, Mode=OneWay}" FontSize="14" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                    </Button>
-                    <Slider x:Name="BottomVolumeSlider"
-                            Minimum="0" Maximum="1" StepFrequency="0.01"
-                            Value="{x:Bind ViewModel.Volume, Mode=TwoWay}"
-                            Width="85" VerticalAlignment="Center"
-                            ThumbToolTipValueConverter="{StaticResource DoubleToPercentage}"
-                            ToolTipService.ToolTip="{x:Bind ViewModel.VolumePercentageText, Mode=OneWay}" />
+                    <StackPanel x:Name="BottomVolumeControlGroup" Orientation="Horizontal" VerticalAlignment="Center" Spacing="4" Background="Transparent">
+                        <Button x:Name="BottomVolumeMuteButton"
+                                Command="{x:Bind ViewModel.ToggleMuteCommand}"
+                                Width="32" Height="32" CornerRadius="16" Padding="0"
+                                Background="Transparent" BorderBrush="Transparent"
+                                ToolTipService.ToolTip="{x:Bind services:Loc.Instance.TextMute, Mode=OneWay}">
+                            <FontIcon Glyph="{x:Bind ViewModel.VolumeGlyph, Mode=OneWay}" FontSize="14" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        </Button>
+                        <Slider x:Name="BottomVolumeSlider"
+                                Minimum="0" Maximum="1" StepFrequency="0.01"
+                                Value="{x:Bind ViewModel.Volume, Mode=TwoWay}"
+                                Width="85" VerticalAlignment="Center"
+                                ThumbToolTipValueConverter="{StaticResource DoubleToPercentage}"
+                                ToolTipService.ToolTip="{x:Bind ViewModel.VolumePercentageText, Mode=OneWay}" />
+                    </StackPanel>
 
                     <Button Command="{x:Bind ViewModel.ToggleFullScreenPlayerCommand}"
-                            Width="38" Height="38" CornerRadius="19" Padding="0"
+                            Width="36" Height="36" CornerRadius="18" Padding="0"
                             Background="Transparent" BorderBrush="Transparent"
-                            ToolTipService.ToolTip="{x:Bind services:Loc.Instance.TextFullScreen, Mode=OneWay}">
-                        <FontIcon Glyph="&#xE740;" FontSize="15" Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                            ToolTipService.ToolTip="{x:Bind ViewModel.FullScreenToggleTooltip, Mode=OneWay}">
+                        <FontIcon Glyph="{x:Bind ViewModel.FullScreenToggleGlyph, Mode=OneWay}" FontSize="15" Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
                     </Button>
                 </StackPanel>
 
             </Grid>
         </Grid>
 
-    <!-- FULLSCREEN PLAYER OVERLAY -->
+    <!-- FULLSCREEN PLAYER OVERLAY (above docked regular player bar) -->
     <Grid x:Name="FullScreenOverlay"
-          Grid.RowSpan="3"
+          Grid.Row="0"
+          Grid.RowSpan="2"
+          Canvas.ZIndex="10"
           Visibility="Collapsed"
           Opacity="0"
           Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
@@ -3276,7 +3326,7 @@
             <Border Background="#A6000000" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" />
         </Grid>
 
-        <Grid ColumnDefinitions="6*, 4*" Padding="40">
+        <Grid ColumnDefinitions="6*, 4*" Padding="40,42,40,28">
             <Grid.ChildrenTransitions>
                 <TransitionCollection>
                     <EntranceThemeTransition FromVerticalOffset="25" />
@@ -3284,7 +3334,7 @@
                 </TransitionCollection>
             </Grid.ChildrenTransitions>
             
-            <!-- Left: Full Player Details -->
+            <!-- Left: Enlarged Album Art (controls stay in the docked regular player bar below) -->
             <Grid Grid.Column="0" RowDefinitions="Auto, *">
                 <!-- Close Fullscreen Button -->
                 <Button Grid.Row="0" Command="{x:Bind ViewModel.ToggleFullScreenPlayerCommand}"
@@ -3294,144 +3344,42 @@
                     <FontIcon Glyph="&#xE711;" FontSize="16" Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
                 </Button>
 
-                <StackPanel Grid.Row="1" VerticalAlignment="Center" HorizontalAlignment="Center" Spacing="20" MaxWidth="520">
-                    <!-- Album Cover with Mouse Wheel Volume Control & Visual Feedback -->
-                    <Grid x:Name="FullScreenAlbumArtContainer"
-                          Width="360" Height="360"
-                          Background="Transparent"
-                          ToolTipService.ToolTip="{x:Bind ViewModel.VolumePercentageText, Mode=OneWay}">
-                        <Border CornerRadius="16">
-                            <Image Source="{x:Bind ViewModel.CurrentSong.ThumbnailUrl, Mode=OneWay}"
-                                   Width="360" Height="360"
-                                   Stretch="UniformToFill"
-                                   HorizontalAlignment="Center" />
-                        </Border>
+                <!-- Enlarged Album Cover with Mouse Wheel 2% Volume Control & Visual Feedback -->
+                <Grid x:Name="FullScreenAlbumArtContainer"
+                      Grid.Row="1"
+                      Width="400" Height="400"
+                      VerticalAlignment="Center"
+                      HorizontalAlignment="Center"
+                      Background="Transparent"
+                      ToolTipService.ToolTip="{x:Bind ViewModel.VolumePercentageText, Mode=OneWay}">
+                    <Border CornerRadius="16" BorderBrush="#26FFFFFF" BorderThickness="1">
+                        <Image Source="{x:Bind ViewModel.CurrentSong.ThumbnailUrl, Mode=OneWay}"
+                               Width="400" Height="400"
+                               Stretch="UniformToFill"
+                               HorizontalAlignment="Center" />
+                    </Border>
 
-                        <!-- Volume OSD Overlay (shown on mouse wheel scroll) -->
-                        <Border x:Name="FullScreenVolumeOsd"
-                                HorizontalAlignment="Center" VerticalAlignment="Center"
-                                Background="#D018181C" BorderBrush="#35FFFFFF" BorderThickness="1"
-                                CornerRadius="20" Padding="18,10"
-                                Opacity="0" IsHitTestVisible="False">
-                            <Border.OpacityTransition>
-                                <ScalarTransition Duration="0:0:0.2" />
-                            </Border.OpacityTransition>
-                            <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-                                <FontIcon Glyph="{x:Bind ViewModel.VolumeGlyph, Mode=OneWay}" FontSize="20" Foreground="{StaticResource MelodiumAccentBrush}" />
-                                <TextBlock Text="{x:Bind ViewModel.VolumePercentageText, Mode=OneWay}" FontSize="16" FontWeight="SemiBold" Foreground="White" VerticalAlignment="Center" />
-                            </StackPanel>
-                        </Border>
-                    </Grid>
-                    
-                    <StackPanel Spacing="6" HorizontalAlignment="Center">
-                        <TextBlock Text="{x:Bind ViewModel.CurrentSong.Title, Mode=OneWay}" FontSize="24" FontWeight="Bold" HorizontalAlignment="Center" TextAlignment="Center" TextTrimming="CharacterEllipsis" MaxLines="2" />
-                        <Button Click="OnCurrentSongArtistClick"
-                                Background="Transparent"
-                                BorderBrush="Transparent"
-                                Padding="8,4"
-                                CornerRadius="6"
-                                HorizontalAlignment="Center"
-                                ToolTipService.ToolTip="{x:Bind services:Loc.Instance.TextGoToArtist, Mode=OneWay}">
-                            <TextBlock Text="{x:Bind ViewModel.CurrentSong.Artist, Mode=OneWay}" FontSize="16" Foreground="{ThemeResource TextFillColorSecondaryBrush}" HorizontalAlignment="Center" TextAlignment="Center" />
-                        </Button>
-                    </StackPanel>
-
-                    <!-- Large Timeline -->
-                    <Grid ColumnDefinitions="Auto, *, Auto" Width="480">
-                        <TextBlock Grid.Column="0" Text="{x:Bind ViewModel.PositionText, Mode=OneWay}" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,12,0" />
-                        <Slider Grid.Column="1" Minimum="0" Maximum="{x:Bind ViewModel.DurationSeconds, Mode=OneWay}" Value="{x:Bind ViewModel.PositionSeconds, Mode=TwoWay}" PointerCaptureLost="OnSliderPointerCaptureLost" VerticalAlignment="Center" />
-                        <TextBlock Grid.Column="2" Text="{x:Bind ViewModel.DurationText, Mode=OneWay}" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" Margin="12,0,0,0" />
-                    </Grid>
-
-                    <!-- Large Controls -->
-                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="18" Margin="0,4,0,0">
-                        <!-- Shuffle Button -->
-                        <Button Command="{x:Bind ViewModel.ToggleShuffleCommand}"
-                                Width="46" Height="46" CornerRadius="23" Padding="0"
-                                Background="{x:Bind ViewModel.IsShuffle, Mode=OneWay, Converter={StaticResource BoolToLyricBg}}"
-                                BorderBrush="{x:Bind ViewModel.IsShuffle, Mode=OneWay, Converter={StaticResource BoolToLyricBorder}}"
-                                BorderThickness="{x:Bind ViewModel.IsShuffle, Mode=OneWay, Converter={StaticResource BoolToLyricBorderThick}}"
-                                ToolTipService.ToolTip="{x:Bind services:Loc.Instance.TextShuffle, Mode=OneWay}">
-                            <FontIcon Glyph="&#xE8B1;" FontSize="18" Foreground="{x:Bind ViewModel.IsShuffle, Mode=OneWay, Converter={StaticResource BoolToLyricBrush}}" />
-                        </Button>
-
-                        <!-- Previous Song -->
-                        <Button Command="{x:Bind ViewModel.PlayPreviousSongCommand}"
-                                Width="46" Height="46" CornerRadius="23" Padding="0"
-                                Background="Transparent" BorderBrush="Transparent"
-                                ToolTipService.ToolTip="{x:Bind services:Loc.Instance.TextPreviousSong, Mode=OneWay}">
-                            <FontIcon Glyph="&#xE892;" FontSize="20" Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
-                        </Button>
-
-                        <!-- Play / Pause Main Button -->
-                        <Button Command="{x:Bind ViewModel.PlayPauseCommand}"
-                                Style="{ThemeResource AccentButtonStyle}"
-                                Width="60" Height="60" CornerRadius="30" Padding="0"
-                                ToolTipService.ToolTip="{x:Bind services:Loc.Instance.TextPlayPause, Mode=OneWay}">
-                            <FontIcon Glyph="{x:Bind ViewModel.PlayPauseGlyph, Mode=OneWay}" FontSize="24" />
-                        </Button>
-
-                        <!-- Next Song -->
-                        <Button Command="{x:Bind ViewModel.PlayNextSongCommand}"
-                                Width="46" Height="46" CornerRadius="23" Padding="0"
-                                Background="Transparent" BorderBrush="Transparent"
-                                ToolTipService.ToolTip="{x:Bind services:Loc.Instance.TextNextSong, Mode=OneWay}">
-                            <FontIcon Glyph="&#xE893;" FontSize="20" Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
-                        </Button>
-
-                        <!-- Repeat Button -->
-                        <Button Command="{x:Bind ViewModel.ToggleRepeatCommand}"
-                                Width="46" Height="46" CornerRadius="23" Padding="0"
-                                Background="{x:Bind ViewModel.IsRepeatActive, Mode=OneWay, Converter={StaticResource BoolToLyricBg}}"
-                                BorderBrush="{x:Bind ViewModel.IsRepeatActive, Mode=OneWay, Converter={StaticResource BoolToLyricBorder}}"
-                                BorderThickness="{x:Bind ViewModel.IsRepeatActive, Mode=OneWay, Converter={StaticResource BoolToLyricBorderThick}}"
-                                ToolTipService.ToolTip="{x:Bind services:Loc.Instance.TextRepeatMode, Mode=OneWay}">
-                            <FontIcon Glyph="{x:Bind ViewModel.RepeatGlyph, Mode=OneWay}" FontSize="18" Foreground="{x:Bind ViewModel.IsRepeatActive, Mode=OneWay, Converter={StaticResource BoolToLyricBrush}}" />
-                        </Button>
-
-                        <!-- Karaoke Lyrics Toggle Button -->
-                        <Button Command="{x:Bind ViewModel.ToggleKaraokeModeCommand}"
-                                Width="46" Height="46" CornerRadius="23" Padding="0"
-                                Background="{x:Bind ViewModel.IsKaraokeMode, Mode=OneWay, Converter={StaticResource BoolToLyricBg}}"
-                                BorderBrush="{x:Bind ViewModel.IsKaraokeMode, Mode=OneWay, Converter={StaticResource BoolToLyricBorder}}"
-                                BorderThickness="{x:Bind ViewModel.IsKaraokeMode, Mode=OneWay, Converter={StaticResource BoolToLyricBorderThick}}"
-                                ToolTipService.ToolTip="{x:Bind services:Loc.Instance.TextLyrics, Mode=OneWay}">
-                            <FontIcon Glyph="&#xE720;" FontSize="18" Foreground="{x:Bind ViewModel.IsKaraokeMode, Mode=OneWay, Converter={StaticResource BoolToLyricBrush}}" />
-                        </Button>
-
-                        <!-- Like / Favorite Button -->
-                        <Button Command="{x:Bind ViewModel.ToggleLikeCurrentSongCommand}"
-                                Width="46" Height="46" CornerRadius="23" Padding="0"
-                                Background="Transparent" BorderBrush="Transparent"
-                                ToolTipService.ToolTip="{x:Bind services:Loc.Instance.TextLikeSong, Mode=OneWay}">
-                            <FontIcon Glyph="{x:Bind ViewModel.CurrentSongLikeGlyph, Mode=OneWay}" FontSize="18"
-                                      Foreground="{x:Bind ViewModel.IsCurrentSongLiked, Mode=OneWay, Converter={StaticResource BoolToLyricBrush}}" />
-                        </Button>
-                    </StackPanel>
-
-                    <!-- Fullscreen Volume Control -->
-                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="10" Margin="0,12,0,0">
-                        <Button x:Name="FullScreenVolumeMuteButton"
-                                Command="{x:Bind ViewModel.ToggleMuteCommand}"
-                                Width="36" Height="36" CornerRadius="18" Padding="0"
-                                Background="Transparent" BorderBrush="Transparent"
-                                ToolTipService.ToolTip="{x:Bind services:Loc.Instance.TextMute, Mode=OneWay}">
-                            <FontIcon Glyph="{x:Bind ViewModel.VolumeGlyph, Mode=OneWay}" FontSize="16" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                        </Button>
-                        <Slider x:Name="FullScreenVolumeSlider"
-                                Minimum="0" Maximum="1" StepFrequency="0.01"
-                                Value="{x:Bind ViewModel.Volume, Mode=TwoWay}"
-                                Width="200" VerticalAlignment="Center"
-                                ThumbToolTipValueConverter="{StaticResource DoubleToPercentage}"
-                                ToolTipService.ToolTip="{x:Bind ViewModel.VolumePercentageText, Mode=OneWay}" />
-                    </StackPanel>
-                </StackPanel>
+                    <!-- Volume OSD Overlay (shown on mouse wheel scroll) -->
+                    <Border x:Name="FullScreenVolumeOsd"
+                            HorizontalAlignment="Center" VerticalAlignment="Center"
+                            Background="#D018181C" BorderBrush="#35FFFFFF" BorderThickness="1"
+                            CornerRadius="20" Padding="18,10"
+                            Opacity="0" IsHitTestVisible="False">
+                        <Border.OpacityTransition>
+                            <ScalarTransition Duration="0:0:0.2" />
+                        </Border.OpacityTransition>
+                        <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                            <FontIcon Glyph="{x:Bind ViewModel.VolumeGlyph, Mode=OneWay}" FontSize="20" Foreground="{StaticResource MelodiumAccentBrush}" />
+                            <TextBlock Text="{x:Bind ViewModel.VolumePercentageText, Mode=OneWay}" FontSize="16" FontWeight="SemiBold" Foreground="White" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Border>
+                </Grid>
             </Grid>
 
             <!-- Right: Playback Queue & Karaoke Lyrics -->
             <Grid Grid.Column="1" RowDefinitions="Auto, *" Margin="24,0,0,0">
                 <Grid Grid.Row="0" ColumnDefinitions="*, Auto" Margin="0,0,0,16">
-                    <!-- Sleek Icon-based Tab Switcher -->
+                    <!-- Sleek Pill Tab Switcher (Queue / Lyrics) -->
                     <Border Grid.Column="0"
                             Background="#14FFFFFF"
                             BorderBrush="#20FFFFFF"
@@ -3444,25 +3392,33 @@
                             <!-- Queue Tab Button -->
                             <Button Click="OnShowQueueClick"
                                     ToolTipService.ToolTip="{x:Bind ViewModel.QueueCountText, Mode=OneWay}"
-                                    Width="42" Height="34"
+                                    Height="34"
                                     CornerRadius="17"
-                                    Padding="0"
+                                    Padding="14,0"
                                     BorderThickness="0"
                                     Background="{x:Bind ViewModel.IsKaraokeMode, Mode=OneWay, Converter={StaticResource BoolToQueueTabBg}}">
-                                <FontIcon Glyph="&#xE8D6;" FontSize="15"
-                                          Foreground="{x:Bind ViewModel.IsKaraokeMode, Mode=OneWay, Converter={StaticResource BoolToQueueTabFg}}" />
+                                <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                    <FontIcon Glyph="&#xE8D6;" FontSize="14"
+                                              Foreground="{x:Bind ViewModel.IsKaraokeMode, Mode=OneWay, Converter={StaticResource BoolToQueueTabFg}}" />
+                                    <TextBlock Text="{x:Bind ViewModel.TextQueue, Mode=OneWay}" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center"
+                                               Foreground="{x:Bind ViewModel.IsKaraokeMode, Mode=OneWay, Converter={StaticResource BoolToQueueTabFg}}" />
+                                </StackPanel>
                             </Button>
 
                             <!-- Karaoke Lyrics Tab Button -->
                             <Button Click="OnShowLyricsClick"
                                     ToolTipService.ToolTip="{x:Bind services:Loc.Instance.TextLyrics, Mode=OneWay}"
-                                    Width="42" Height="34"
+                                    Height="34"
                                     CornerRadius="17"
-                                    Padding="0"
+                                    Padding="14,0"
                                     BorderThickness="0"
                                     Background="{x:Bind ViewModel.IsKaraokeMode, Mode=OneWay, Converter={StaticResource BoolToLyricsTabBg}}">
-                                <FontIcon Glyph="&#xE720;" FontSize="15"
-                                          Foreground="{x:Bind ViewModel.IsKaraokeMode, Mode=OneWay, Converter={StaticResource BoolToLyricsTabFg}}" />
+                                <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                    <FontIcon Glyph="&#xE720;" FontSize="14"
+                                              Foreground="{x:Bind ViewModel.IsKaraokeMode, Mode=OneWay, Converter={StaticResource BoolToLyricsTabFg}}" />
+                                    <TextBlock Text="{x:Bind services:Loc.Instance.TextLyrics, Mode=OneWay}" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center"
+                                               Foreground="{x:Bind ViewModel.IsKaraokeMode, Mode=OneWay, Converter={StaticResource BoolToLyricsTabFg}}" />
+                                </StackPanel>
                             </Button>
                         </StackPanel>
                     </Border>

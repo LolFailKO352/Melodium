@@ -73,13 +73,13 @@ public class UpdateService
             if (parsed != null) return parsed;
         }
 
-        return new Version(2, 0, 1, 0);
+        return new Version(2, 1, 0, 0);
     }
 
     public static string GetCurrentVersionDisplay()
     {
         var ver = GetCurrentVersion();
-        return $"{ver.Major}.{ver.Minor}" + (ver.Build > 0 ? $".{ver.Build}" : "");
+        return $"{ver.Major}.{ver.Minor}.{Math.Max(0, ver.Build)}";
     }
 
     public async Task<UpdateCheckResult> CheckForUpdatesAsync(CancellationToken cancellationToken = default)

@@ -158,7 +158,13 @@ public class TranslationService
         { "TextTryAgainOrSelectOther", "Try again or select another song." },
         { "TextTryAgain", "Try again" },
         { "TextLoadingLyrics", "Loading lyrics..." },
-        { "TextShowHideWindow", "Show / Hide window" }
+        { "TextShowHideWindow", "Show / Hide window" },
+        { "TextForward", "Forward" },
+        { "TextMouseSideButtons", "Mouse side buttons" },
+        { "TextMouseSideButtonsDesc", "Choose what the mouse Back and Forward side buttons do inside Melodium." },
+        { "TextMouseSideButtonsNavigation", "Navigation (Back / Forward)" },
+        { "TextMouseSideButtonsPlayback", "Track control (Previous / Next track)" },
+        { "TextMouseSideButtonsDisabled", "Disabled" }
     };
 
     public static readonly Dictionary<string, string> Czech = new()
@@ -290,7 +296,13 @@ public class TranslationService
         { "TextTryAgainOrSelectOther", "Zkuste to znovu nebo vyberte jinou skladbu." },
         { "TextTryAgain", "Zkusit znovu" },
         { "TextLoadingLyrics", "Načítám text skladby..." },
-        { "TextShowHideWindow", "Zobrazit / Skrýt okno" }
+        { "TextShowHideWindow", "Zobrazit / Skrýt okno" },
+        { "TextForward", "Vpřed" },
+        { "TextMouseSideButtons", "Boční tlačítka myši" },
+        { "TextMouseSideButtonsDesc", "Vyberte, jakou akci provedou boční tlačítka myši (Zpět / Vpřed) v okně Melodia." },
+        { "TextMouseSideButtonsNavigation", "Navigace (Zpět / Vpřed)" },
+        { "TextMouseSideButtonsPlayback", "Ovládání přehrávání (Předchozí / Další skladba)" },
+        { "TextMouseSideButtonsDisabled", "Vypnuto" }
     };
 
     public static readonly Dictionary<string, string> Slovak = new()
@@ -422,7 +434,13 @@ public class TranslationService
         { "TextTryAgainOrSelectOther", "Skúste to znova alebo vyberte inú skladbu." },
         { "TextTryAgain", "Skúsiť znova" },
         { "TextLoadingLyrics", "Načítavam text skladby..." },
-        { "TextShowHideWindow", "Zobraziť / Skryť okno" }
+        { "TextShowHideWindow", "Zobraziť / Skryť okno" },
+        { "TextForward", "Dopredu" },
+        { "TextMouseSideButtons", "Bočné tlačidlá myši" },
+        { "TextMouseSideButtonsDesc", "Vyberte, akú akciu vykonajú bočné tlačidlá myši (Späť / Dopredu) v okne Melodia." },
+        { "TextMouseSideButtonsNavigation", "Navigácia (Späť / Dopredu)" },
+        { "TextMouseSideButtonsPlayback", "Ovládanie prehrávania (Predchádzajúca / Ďalšia skladba)" },
+        { "TextMouseSideButtonsDisabled", "Vypnuté" }
     };
 
     public TranslationService()

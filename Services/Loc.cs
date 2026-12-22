@@ -136,6 +136,12 @@ public partial class Loc : ObservableObject
     [ObservableProperty] public partial string TextTryAgain { get; set; } = "Try again";
     [ObservableProperty] public partial string TextLoadingLyrics { get; set; } = "Loading lyrics...";
     [ObservableProperty] public partial string TextShowHideWindow { get; set; } = "Show / Hide window";
+    [ObservableProperty] public partial string TextForward { get; set; } = "Forward";
+    [ObservableProperty] public partial string TextMouseSideButtons { get; set; } = "Mouse side buttons";
+    [ObservableProperty] public partial string TextMouseSideButtonsDesc { get; set; } = "Choose what the mouse Back and Forward side buttons do inside Melodium.";
+    [ObservableProperty] public partial string TextMouseSideButtonsNavigation { get; set; } = "Navigation (Back / Forward)";
+    [ObservableProperty] public partial string TextMouseSideButtonsPlayback { get; set; } = "Track control (Previous / Next track)";
+    [ObservableProperty] public partial string TextMouseSideButtonsDisabled { get; set; } = "Disabled";
 
     public void ApplyDictionary(IDictionary<string, string> dict)
     {

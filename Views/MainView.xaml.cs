@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Threading.Tasks;
+using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
@@ -22,6 +23,8 @@ public sealed partial class MainView : UserControl
 {
     public MainViewModel ViewModel => (MainViewModel)DataContext;
     public Grid TitleBarElement => AppTitleBar;
+    public event Action<bool>? MouseSideButtonHandled;
+    private bool _globalInputHandlersAttached;
 
     public MainView()
     {
@@ -37,15 +40,19 @@ public sealed partial class MainView : UserControl
             SetupBlurEffect();
             SyncNavSelection(ViewModel?.CurrentView ?? "Home");
 
-            // Mouse wheel volume control for volume sliders, mute buttons, and fullscreen album art
-            BottomVolumeSlider?.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler(OnVolumePointerWheelChanged), true);
-            BottomVolumeMuteButton?.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler(OnVolumePointerWheelChanged), true);
-            FullScreenVolumeSlider?.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler(OnVolumePointerWheelChanged), true);
-            FullScreenVolumeMuteButton?.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler(OnVolumePointerWheelChanged), true);
-            FullScreenAlbumArtContainer?.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler(OnVolumePointerWheelChanged), true);
+            if (!_globalInputHandlersAttached)
+            {
+                _globalInputHandlersAttached = true;
 
-            // Escape key to close fullscreen player
-            this.AddHandler(UIElement.KeyDownEvent, new KeyEventHandler(OnMainViewKeyDown), true);
+                // Mouse wheel volume control (2% steps) for volume bar and fullscreen album art
+                BottomVolumeControlGroup?.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler(OnVolumePointerWheelChanged), true);
+                FullScreenAlbumArtContainer?.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler(OnVolumePointerWheelChanged), true);
+
+                // Keyboard shortcuts (Escape, F5, Back/Forward, Alt+Left/Right) & Mouse side buttons (XButton1/XButton2)
+                this.AddHandler(UIElement.KeyDownEvent, new KeyEventHandler(OnMainViewKeyDown), true);
+                this.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler(OnMainViewPointerPressed), true);
+                this.AddHandler(UIElement.PointerReleasedEvent, new PointerEventHandler(OnMainViewPointerReleased), true);
+            }
 
             // Initialize fullscreen player animations and initial state
             InitFullScreenAnimations();
@@ -90,9 +97,13 @@ public sealed partial class MainView : UserControl
 
     private void SyncNavSelection(string? viewName)
     {
-        if (TitleBarBackButton != null)
+        if (TitleBarBackButton != null && ViewModel != null)
         {
-            TitleBarBackButton.IsEnabled = viewName != "Home";
+            TitleBarBackButton.IsEnabled = ViewModel.CanGoBack;
+        }
+        if (TitleBarForwardButton != null && ViewModel != null)
+        {
+            TitleBarForwardButton.IsEnabled = ViewModel.CanGoForward;
         }
     }
 
@@ -139,6 +150,15 @@ public sealed partial class MainView : UserControl
         if (ViewModel != null)
         {
             ViewModel.GoBackCommand.Execute(null);
+            SyncNavSelection(ViewModel.CurrentView);
+        }
+    }
+
+    private void OnTitleBarForwardClick(object sender, RoutedEventArgs e)
+    {
+        if (ViewModel != null)
+        {
+            ViewModel.GoForwardCommand.Execute(null);
             SyncNavSelection(ViewModel.CurrentView);
         }
     }
@@ -312,6 +332,46 @@ public sealed partial class MainView : UserControl
         }
     }
 
+    private void OnMainViewPointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        if (ViewModel == null) return;
+
+        var props = e.GetCurrentPoint(this).Properties;
+        if (props.PointerUpdateKind == PointerUpdateKind.XButton1Pressed)
+        {
+            if (ViewModel.HandleMouseSideButton(isForward: false))
+            {
+                MouseSideButtonHandled?.Invoke(false);
+                e.Handled = true;
+            }
+        }
+        else if (props.PointerUpdateKind == PointerUpdateKind.XButton2Pressed)
+        {
+            if (ViewModel.HandleMouseSideButton(isForward: true))
+            {
+                MouseSideButtonHandled?.Invoke(true);
+                e.Handled = true;
+            }
+        }
+    }
+
+    private void OnMainViewPointerReleased(object sender, PointerRoutedEventArgs e)
+    {
+        if (ViewModel == null || ViewModel.MouseSideButtonMode == 2) return;
+
+        var props = e.GetCurrentPoint(this).Properties;
+        if (props.PointerUpdateKind == PointerUpdateKind.XButton1Released)
+        {
+            MouseSideButtonHandled?.Invoke(false);
+            e.Handled = true;
+        }
+        else if (props.PointerUpdateKind == PointerUpdateKind.XButton2Released)
+        {
+            MouseSideButtonHandled?.Invoke(true);
+            e.Handled = true;
+        }
+    }
+
     private void OnMainViewKeyDown(object sender, KeyRoutedEventArgs e)
     {
         if (e.Key == Windows.System.VirtualKey.Escape)
@@ -330,6 +390,61 @@ public sealed partial class MainView : UserControl
                 AnimateReloadIcon(HomeReloadIconRotation);
                 _ = ViewModel.RefreshCurrentViewAsync();
                 e.Handled = true;
+            }
+        }
+        else if (e.Key == Windows.System.VirtualKey.GoBack)
+        {
+            if (ViewModel != null)
+            {
+                if (ViewModel.IsFullScreenPlayerVisible)
+                {
+                    ViewModel.IsFullScreenPlayerVisible = false;
+                }
+                else if (ViewModel.CanGoBack)
+                {
+                    ViewModel.GoBackCommand.Execute(null);
+                }
+                MouseSideButtonHandled?.Invoke(false);
+                e.Handled = true;
+            }
+        }
+        else if (e.Key == Windows.System.VirtualKey.GoForward)
+        {
+            if (ViewModel != null)
+            {
+                if (!ViewModel.IsFullScreenPlayerVisible && ViewModel.CanGoForward)
+                {
+                    ViewModel.GoForwardCommand.Execute(null);
+                }
+                MouseSideButtonHandled?.Invoke(true);
+                e.Handled = true;
+            }
+        }
+        else if (e.Key == Windows.System.VirtualKey.Left || e.Key == Windows.System.VirtualKey.Right)
+        {
+            bool isAltDown = InputKeyboardSource.GetKeyStateForCurrentThread(Windows.System.VirtualKey.Menu).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+            bool isCtrlDown = InputKeyboardSource.GetKeyStateForCurrentThread(Windows.System.VirtualKey.Control).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+            bool isShiftDown = InputKeyboardSource.GetKeyStateForCurrentThread(Windows.System.VirtualKey.Shift).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+
+            if (isAltDown && !isCtrlDown && !isShiftDown && ViewModel != null)
+            {
+                if (e.Key == Windows.System.VirtualKey.Left)
+                {
+                    if (ViewModel.IsFullScreenPlayerVisible)
+                    {
+                        ViewModel.IsFullScreenPlayerVisible = false;
+                    }
+                    else if (ViewModel.CanGoBack)
+                    {
+                        ViewModel.GoBackCommand.Execute(null);
+                    }
+                    e.Handled = true;
+                }
+                else if (!ViewModel.IsFullScreenPlayerVisible && ViewModel.CanGoForward)
+                {
+                    ViewModel.GoForwardCommand.Execute(null);
+                    e.Handled = true;
+                }
             }
         }
     }
@@ -1512,16 +1627,16 @@ public sealed partial class MainView : UserControl
         int delta = pointerPoint.Properties.MouseWheelDelta;
         if (delta == 0) return;
 
-        // MouseWheelDelta is typically +/-120 per detent.
-        double steps = delta / 120.0;
-        if (Math.Abs(steps) < 0.2)
+        // MouseWheelDelta is typically +/-120 per detent (2% per notch, matching Windows sound settings).
+        int notches = (int)Math.Round(delta / 120.0);
+        if (notches == 0)
         {
-            steps = delta > 0 ? 1.0 : -1.0;
+            notches = delta > 0 ? 1 : -1;
         }
 
-        // Adjust volume in 5% steps
-        double change = steps * 0.05;
-        double newVol = Math.Clamp(Math.Round(ViewModel.Volume + change, 2), 0.0, 1.0);
+        int currentPercent = (int)Math.Round(ViewModel.Volume * 100.0);
+        int targetPercent = Math.Clamp(currentPercent + (notches * 2), 0, 100);
+        double newVol = targetPercent / 100.0;
 
         if (Math.Abs(ViewModel.Volume - newVol) > 0.0001)
         {

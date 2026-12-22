@@ -19,6 +19,32 @@ public sealed partial class MainWindow : Window
     public IRelayCommand PlayPreviousSongCommand { get; }
 
     private Action? _updateTrayStateAction;
+    private IntPtr _windowHandle;
+    private SubclassProc? _windowSubclassProc;
+    private long _suppressAppCommandBackUntilTick;
+    private long _suppressAppCommandForwardUntilTick;
+
+    private const uint WM_NCXBUTTONDOWN = 0x00AB;
+    private const uint WM_NCXBUTTONUP = 0x00AC;
+    private const uint WM_XBUTTONDOWN = 0x020B;
+    private const uint WM_XBUTTONUP = 0x020C;
+    private const uint WM_APPCOMMAND = 0x0319;
+    private const int XBUTTON1 = 0x0001;
+    private const int XBUTTON2 = 0x0002;
+    private const int APPCOMMAND_BROWSER_BACKWARD = 1;
+    private const int APPCOMMAND_BROWSER_FORWARD = 2;
+    private static readonly UIntPtr MouseSideButtonSubclassId = (UIntPtr)0x4D454C01;
+
+    private delegate IntPtr SubclassProc(IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam, UIntPtr uIdSubclass, UIntPtr dwRefData);
+
+    [System.Runtime.InteropServices.DllImport("comctl32.dll", SetLastError = true)]
+    private static extern bool SetWindowSubclass(IntPtr hWnd, SubclassProc pfnSubclass, UIntPtr uIdSubclass, UIntPtr dwRefData);
+
+    [System.Runtime.InteropServices.DllImport("comctl32.dll", SetLastError = true)]
+    private static extern bool RemoveWindowSubclass(IntPtr hWnd, SubclassProc pfnSubclass, UIntPtr uIdSubclass);
+
+    [System.Runtime.InteropServices.DllImport("comctl32.dll")]
+    private static extern IntPtr DefSubclassProc(IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam);
 
     public MainWindow(MainViewModel viewModel)
     {
@@ -35,10 +61,15 @@ public sealed partial class MainWindow : Window
 
         // Assign ViewModel DataContext
         MainContent.DataContext = ViewModel;
+        MainContent.MouseSideButtonHandled += SuppressNextAppCommand;
 
         // Custom TitleBar setup
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(MainContent.TitleBarElement);
+
+        // Win32 subclassing pro boční tlačítka myši nad vlastním TitleBarem a přes WM_APPCOMMAND
+        SetupMouseSideButtonSubclass();
+        this.Closed += (s, e) => RemoveMouseSideButtonSubclass();
 
         // Window size
         AppWindow.Resize(new Windows.Graphics.SizeInt32(1280, 800));
@@ -74,11 +105,125 @@ public sealed partial class MainWindow : Window
 
     public void DisposeTrayIcon()
     {
+        RemoveMouseSideButtonSubclass();
         try
         {
             TrayIcon?.Dispose();
         }
         catch { }
+    }
+
+    private void SetupMouseSideButtonSubclass()
+    {
+        try
+        {
+            _windowHandle = WinRT.Interop.WindowNative.GetWindowHandle(this);
+            if (_windowHandle != IntPtr.Zero && _windowSubclassProc == null)
+            {
+                _windowSubclassProc = WindowSubclassProc;
+                SetWindowSubclass(_windowHandle, _windowSubclassProc, MouseSideButtonSubclassId, UIntPtr.Zero);
+            }
+        }
+        catch { }
+    }
+
+    private void RemoveMouseSideButtonSubclass()
+    {
+        try
+        {
+            if (_windowHandle != IntPtr.Zero && _windowSubclassProc != null)
+            {
+                RemoveWindowSubclass(_windowHandle, _windowSubclassProc, MouseSideButtonSubclassId);
+                _windowSubclassProc = null;
+            }
+        }
+        catch { }
+    }
+
+    private void SuppressNextAppCommand(bool isForward)
+    {
+        long until = Environment.TickCount64 + 600;
+        if (isForward)
+        {
+            _suppressAppCommandForwardUntilTick = until;
+        }
+        else
+        {
+            _suppressAppCommandBackUntilTick = until;
+        }
+    }
+
+    private bool ConsumeSuppressedAppCommand(bool isForward)
+    {
+        long now = Environment.TickCount64;
+        if (isForward)
+        {
+            if (now <= _suppressAppCommandForwardUntilTick)
+            {
+                _suppressAppCommandForwardUntilTick = 0;
+                return true;
+            }
+            return false;
+        }
+
+        if (now <= _suppressAppCommandBackUntilTick)
+        {
+            _suppressAppCommandBackUntilTick = 0;
+            return true;
+        }
+        return false;
+    }
+
+    private IntPtr WindowSubclassProc(IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam, UIntPtr uIdSubclass, UIntPtr dwRefData)
+    {
+        try
+        {
+            if (ViewModel.MouseSideButtonMode != 2)
+            {
+                if (uMsg == WM_NCXBUTTONDOWN || uMsg == WM_XBUTTONDOWN)
+                {
+                    int xButton = (int)(((ulong)wParam.ToInt64() >> 16) & 0xFFFF);
+                    if (xButton == XBUTTON1 || xButton == XBUTTON2)
+                    {
+                        bool isForward = xButton == XBUTTON2;
+                        if (ViewModel.HandleMouseSideButton(isForward))
+                        {
+                            SuppressNextAppCommand(isForward);
+                            return (IntPtr)1;
+                        }
+                    }
+                }
+                else if (uMsg == WM_NCXBUTTONUP || uMsg == WM_XBUTTONUP)
+                {
+                    int xButton = (int)(((ulong)wParam.ToInt64() >> 16) & 0xFFFF);
+                    if (xButton == XBUTTON1 || xButton == XBUTTON2)
+                    {
+                        SuppressNextAppCommand(xButton == XBUTTON2);
+                        return (IntPtr)1;
+                    }
+                }
+                else if (uMsg == WM_APPCOMMAND)
+                {
+                    int cmd = (int)(((ulong)lParam.ToInt64() >> 16) & 0x0FFF);
+                    if (cmd == APPCOMMAND_BROWSER_BACKWARD || cmd == APPCOMMAND_BROWSER_FORWARD)
+                    {
+                        bool isForward = cmd == APPCOMMAND_BROWSER_FORWARD;
+                        if (ConsumeSuppressedAppCommand(isForward))
+                        {
+                            return (IntPtr)1;
+                        }
+
+                        if (ViewModel.HandleMouseSideButton(isForward))
+                        {
+                            return (IntPtr)1;
+                        }
+                    }
+                }
+            }
+        }
+        catch { }
+
+        return DefSubclassProc(hWnd, uMsg, wParam, lParam);
     }
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]

@@ -3,6 +3,30 @@
 All notable changes to **Melodium** are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
+## [2.1.0] – 2026-12-22
+
+### 🎬 Unified Fullscreen Player Redesign
+- **Consistent Bottom Playback Controls**:
+  - Redesigned the fullscreen player overlay so playback controls, timeline slider, Like/Dislike, Cast, and Volume stay docked in the exact same modern bottom player bar as the regular view.
+  - Fullscreen now focuses cleanly on the enlarged album artwork on the left and the interactive **Queue / Lyrics** panel on the right, with clear labeled pill tabs and quick Queue & Lyrics toggle buttons directly in the bottom bar.
+
+### 🖱️ Mouse Side Buttons & Full Navigation History
+- **Back / Forward Navigation Stack**:
+  - Upgraded view navigation from a single previous-view pointer to a full 50-step **Back / Forward** history stack that preserves visited artists, playlists, and search queries.
+  - Added a **Forward** navigation button next to Back in the custom title bar along with keyboard shortcuts (`Alt + Left` / `Alt + Right`, `GoBack` / `GoForward`).
+- **Native Mouse Side Button Support (`XButton1` / `XButton2`)**:
+  - Added support for mouse side buttons across the entire XAML UI, custom title bar drag region, and driver-level `WM_APPCOMMAND` events (with double-trigger protection).
+  - Added a **Mouse side buttons** setting allowing you to choose between **Navigation (Back / Forward)**, **Track control (Previous / Next track)**, or **Disabled**.
+
+### 🔊 Precise 2% Mouse Wheel Volume Control
+- **Windows-Style Volume Increments**:
+  - Updated mouse wheel volume scrolling (over both the bottom volume controls and fullscreen album artwork) from 5% to **2%** per notch, matching native Windows sound settings.
+  - Fixed floating-point percentage display rounding so volume labels always display exact integer values.
+
+### 🛠️ Version & Installer Maintenance
+- Bumped application version to **2.1.0** (`2.1.0.0`) across `Melodium.csproj`, `app.manifest`, WiX MSI installer (`Package.wxs`), `build-installer.ps1`, and `UpdateService`.
+
+---
 ## [2.0.1] – 2026-12-08
 
 ### 📱 Phone Remote Control (YouTube Lounge) Fixes
