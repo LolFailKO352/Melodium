@@ -48,6 +48,9 @@ public partial class Loc : ObservableObject
     [ObservableProperty] public partial string TextGoToAlbum { get; set; } = "Go to album";
     [ObservableProperty] public partial string TextGoToArtist { get; set; } = "Go to artist";
     [ObservableProperty] public partial string TextShare { get; set; } = "Share";
+    [ObservableProperty] public partial string TextCopyYtMusicLink { get; set; } = "Copy YouTube Music link";
+    [ObservableProperty] public partial string TextCopyYoutubeLink { get; set; } = "Copy YouTube link";
+    [ObservableProperty] public partial string TextLinkCopied { get; set; } = "Link copied to clipboard";
     [ObservableProperty] public partial string TextStartMix { get; set; } = "Start radio";
     [ObservableProperty] public partial string TextShuffle { get; set; } = "Shuffle";
     [ObservableProperty] public partial string TextPlaybackQueue { get; set; } = "Playback Queue";

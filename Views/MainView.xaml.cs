@@ -1283,6 +1283,120 @@ public sealed partial class MainView : UserControl
             ViewModel.RemoveFromQueueCommand.Execute(song);
     }
 
+    private static SongModel? ExtractSongFromSender(object sender)
+    {
+        var param = (sender as MenuFlyoutItem)?.CommandParameter;
+        if (param is SongModel s) return s;
+        if (param is HomeItemModel hi) return hi.Song;
+        if (param is RecapSongStat rs) return rs.Song;
+
+        var fe = sender as FrameworkElement;
+        if (fe?.Tag is SongModel ts) return ts;
+        if (fe?.Tag is HomeItemModel thi) return thi.Song;
+        if (fe?.Tag is RecapSongStat trs) return trs.Song;
+
+        if (fe?.DataContext is SongModel ds) return ds;
+        if (fe?.DataContext is HomeItemModel dhi) return dhi.Song;
+        if (fe?.DataContext is RecapSongStat drs) return drs.Song;
+
+        return null;
+    }
+
+    private void OnSongContextShareYtMusicClick(object sender, RoutedEventArgs e)
+    {
+        CopySongLinkToClipboard(ExtractSongFromSender(sender), useStandardYouTube: false);
+    }
+
+    private void OnSongContextShareYoutubeClick(object sender, RoutedEventArgs e)
+    {
+        CopySongLinkToClipboard(ExtractSongFromSender(sender), useStandardYouTube: true);
+    }
+
+    private void OnCurrentSongShareYtMusicClick(object sender, RoutedEventArgs e)
+    {
+        CopySongLinkToClipboard(ViewModel?.CurrentSong, useStandardYouTube: false);
+    }
+
+    private void OnCurrentSongShareYoutubeClick(object sender, RoutedEventArgs e)
+    {
+        CopySongLinkToClipboard(ViewModel?.CurrentSong, useStandardYouTube: true);
+    }
+
+    private void OnCurrentSongStartMixClick(object sender, RoutedEventArgs e)
+    {
+        if (ViewModel?.CurrentSong != null)
+        {
+            _ = ViewModel.StartMixCommand.ExecuteAsync(ViewModel.CurrentSong);
+        }
+    }
+
+    private void OnCurrentSongAddToPlaylistClick(object sender, RoutedEventArgs e)
+    {
+        if (ViewModel?.CurrentSong != null)
+        {
+            var dummyItem = new MenuFlyoutItem { CommandParameter = ViewModel.CurrentSong };
+            OnSongContextAddToPlaylistClick(dummyItem, e);
+        }
+    }
+
+    private DispatcherTimer? _shareToastTimer;
+
+    private void CopySongLinkToClipboard(SongModel? song, bool useStandardYouTube)
+    {
+        if (song == null || string.IsNullOrWhiteSpace(song.VideoId)) return;
+
+        string videoId = song.VideoId.Trim();
+        string url = useStandardYouTube
+            ? $"https://youtu.be/{Uri.EscapeDataString(videoId)}"
+            : $"https://music.youtube.com/watch?v={Uri.EscapeDataString(videoId)}";
+
+        try
+        {
+            var dataPackage = new Windows.ApplicationModel.DataTransfer.DataPackage();
+            dataPackage.SetText(url);
+            Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(dataPackage);
+            Windows.ApplicationModel.DataTransfer.Clipboard.Flush();
+
+            string label = Loc.Instance.TextLinkCopied;
+            string songLabel = string.IsNullOrWhiteSpace(song.Title) ? url : song.Title;
+            ShowShareToast($"{label} • {songLabel}");
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[ShareLink] Clipboard error: {ex}");
+        }
+    }
+
+    private void ShowShareToast(string message)
+    {
+        if (ShareToastOverlay == null || ShareToastText == null) return;
+
+        ShareToastText.Text = message;
+        ShareToastOverlay.Opacity = 1.0;
+
+        if (_shareToastTimer == null)
+        {
+            _shareToastTimer = new DispatcherTimer
+            {
+                Interval = TimeSpan.FromMilliseconds(2200)
+            };
+            _shareToastTimer.Tick += (s, args) =>
+            {
+                _shareToastTimer.Stop();
+                if (ShareToastOverlay != null)
+                {
+                    ShareToastOverlay.Opacity = 0.0;
+                }
+            };
+        }
+        else
+        {
+            _shareToastTimer.Stop();
+        }
+
+        _shareToastTimer.Start();
+    }
+
     private void OnAlbumContextPlayClick(object sender, RoutedEventArgs e)
     {
         var album = (sender as MenuFlyoutItem)?.CommandParameter as AlbumModel

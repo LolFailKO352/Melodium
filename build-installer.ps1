@@ -25,10 +25,10 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
             while ($parts.Length -lt 4) { $parts += "0" }
             $Version = ($parts[0..3] -join '.')
         } else {
-            $Version = "2.1.0.0"
+            $Version = "2.1.1.0"
         }
     } catch {
-        $Version = "2.1.0.0"
+        $Version = "2.1.1.0"
     }
 }
 

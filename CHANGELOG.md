@@ -3,6 +3,21 @@
 All notable changes to **Melodium** are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
+## [2.1.1] – 2026-12-23
+
+### 🔗 Song Link Sharing in Context Menus
+- **Right-Click Share Submenu Everywhere**:
+  - Added a **Share** submenu to all song right-click menus across Home, Explore, Search, Library, Artist, Playlist, Profile History, Recap Top Songs, Fullscreen Queue, as well as the currently playing song in the bottom player bar and fullscreen album cover.
+  - Supports one-click copying of both **YouTube Music** (`https://music.youtube.com/watch?v=...`) and standard **YouTube** (`https://youtu.be/...`) links directly to the clipboard (`Clipboard.Flush()` persists links after closing the app).
+- **Clipboard Confirmation Toast**:
+  - Added a sleek floating confirmation toast displaying the copied track title whenever a song link is copied.
+- **Localization**:
+  - Added English, Czech, and Slovak strings for all share menu items and clipboard notifications.
+
+### 🛠️ Version & Installer Maintenance
+- Bumped application version to **2.1.1** (`2.1.1.0`) across `Melodium.csproj`, `app.manifest`, WiX MSI installer (`Package.wxs`), `build-installer.ps1`, and `UpdateService`.
+
+---
 ## [2.1.0] – 2026-12-22
 
 ### 🎬 Unified Fullscreen Player Redesign
