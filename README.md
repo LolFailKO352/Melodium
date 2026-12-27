@@ -1,5 +1,7 @@
 # Melodium (Unofficial YouTube Music Client)
 
+[![Sponsor LolFailKO352 on GitHub](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-ea4aaa?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/LolFailKO352)
+
 A modern, fast, and unofficial YouTube Music desktop client built on **WinUI 3** and the **Windows App SDK** (.NET 10). This application brings the best of YouTube Music straight to your Windows desktop with native performance, fluent UI design, personalized recommendation algorithms, and deep system integration.
 
 ## ✨ Features
@@ -50,6 +52,12 @@ https://dotnet.microsoft.com/en-us/download/dotnet/thank-you/runtime-desktop-10.
 
 MS Edge WebView2 (if you are not a tech-savvy person, you should already have it)
 https://developer.microsoft.com/cs-cz/microsoft-edge/webview2?form=MA13LH&cs=3715420047#download
+
+## 💖 Support & Sponsor
+
+If you enjoy **Melodium** and want to support its development, you can become a sponsor on [GitHub Sponsors](https://github.com/sponsors/LolFailKO352).
+
+[![Sponsor LolFailKO352 on GitHub](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/LolFailKO352)
 
 ## 📄 License
 This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for more details.
