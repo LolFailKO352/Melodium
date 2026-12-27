@@ -73,7 +73,7 @@ public class UpdateService
             if (parsed != null) return parsed;
         }
 
-        return new Version(2, 1, 1, 0);
+        return new Version(2, 1, 2, 0);
     }
 
     public static string GetCurrentVersionDisplay()

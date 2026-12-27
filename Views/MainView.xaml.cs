@@ -23,8 +23,23 @@ public sealed partial class MainView : UserControl
 {
     public MainViewModel ViewModel => (MainViewModel)DataContext;
     public Grid TitleBarElement => AppTitleBar;
+    public AutoSuggestBox SearchBoxElement => SearchBox;
     public event Action<bool>? MouseSideButtonHandled;
+    public event Action? TitleBarRegionsChanged;
     private bool _globalInputHandlersAttached;
+
+    public IEnumerable<FrameworkElement> GetTitleBarInteractiveElements()
+    {
+        if (ViewModel?.IsFullScreenPlayerVisible == true)
+        {
+            if (FullScreenCloseButton != null) yield return FullScreenCloseButton;
+            yield break;
+        }
+
+        if (TitleBarNavButtons != null) yield return TitleBarNavButtons;
+        if (SearchBox != null) yield return SearchBox;
+        if (TitleBarAccountButton != null) yield return TitleBarAccountButton;
+    }
 
     public MainView()
     {
@@ -52,7 +67,13 @@ public sealed partial class MainView : UserControl
                 this.AddHandler(UIElement.KeyDownEvent, new KeyEventHandler(OnMainViewKeyDown), true);
                 this.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler(OnMainViewPointerPressed), true);
                 this.AddHandler(UIElement.PointerReleasedEvent, new PointerEventHandler(OnMainViewPointerReleased), true);
+
+                // Keep TitleBar passthrough regions synchronized so SearchBox supports mouse text selection
+                if (AppTitleBar != null) AppTitleBar.SizeChanged += (_, _) => TitleBarRegionsChanged?.Invoke();
+                if (SearchBox != null) SearchBox.SizeChanged += (_, _) => TitleBarRegionsChanged?.Invoke();
             }
+
+            TitleBarRegionsChanged?.Invoke();
 
             // Initialize fullscreen player animations and initial state
             InitFullScreenAnimations();
@@ -75,6 +96,7 @@ public sealed partial class MainView : UserControl
                         MainThread.BeginInvokeOnMainThread(() =>
                         {
                             OnFullScreenVisibilityChanged(ViewModel.IsFullScreenPlayerVisible);
+                            TitleBarRegionsChanged?.Invoke();
                         });
                     }
                     else if (args.PropertyName == nameof(MainViewModel.HeroSpotlightIndex))
@@ -486,57 +508,113 @@ public sealed partial class MainView : UserControl
     }
 
 
-    private DispatcherTimer? _searchDebounceTimer;
+    private System.Threading.CancellationTokenSource? _searchSuggestCts;
 
     private void SearchBox_QuerySubmitted(AutoSuggestBox sender, AutoSuggestBoxQuerySubmittedEventArgs args)
     {
-        _searchDebounceTimer?.Stop();
+        _searchSuggestCts?.Cancel();
+        sender.IsSuggestionListOpen = false;
+
+        if (ViewModel == null) return;
+
+        if (args.ChosenSuggestion is SearchSuggestionModel chosen)
+        {
+            if (chosen.Kind == SearchSuggestionKind.Song && chosen.Song != null)
+            {
+                ViewModel.RecordRecentSearch(chosen.QueryText);
+                _ = ViewModel.PlaySongCommand.ExecuteAsync(chosen.Song);
+                return;
+            }
+            if (chosen.Kind == SearchSuggestionKind.Artist && chosen.Artist != null)
+            {
+                ViewModel.RecordRecentSearch(chosen.QueryText);
+                _ = ViewModel.OpenArtistCommand.ExecuteAsync(chosen.Artist);
+                return;
+            }
+            if (chosen.Kind == SearchSuggestionKind.Album && chosen.Album != null)
+            {
+                ViewModel.RecordRecentSearch(chosen.QueryText);
+                _ = ViewModel.OpenAlbumCommand.ExecuteAsync(chosen.Album);
+                return;
+            }
+            if (chosen.Kind == SearchSuggestionKind.Playlist && chosen.Playlist != null)
+            {
+                ViewModel.RecordRecentSearch(chosen.QueryText);
+                _ = ViewModel.OpenPlaylistCommand.ExecuteAsync(chosen.Playlist);
+                return;
+            }
+
+            ExecuteSearch(chosen.QueryText);
+            return;
+        }
+
         string query = !string.IsNullOrWhiteSpace(args.QueryText) ? args.QueryText : sender.Text;
         ExecuteSearch(query);
     }
 
-    private void SearchBox_TextChanged(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args)
+    private void SearchBox_SuggestionChosen(AutoSuggestBox sender, AutoSuggestBoxSuggestionChosenEventArgs args)
     {
-        if (args.Reason == AutoSuggestionBoxTextChangeReason.ProgrammaticChange) return;
-
-        if (string.IsNullOrWhiteSpace(sender.Text))
-        {
-            _searchDebounceTimer?.Stop();
-            if (ViewModel?.CurrentView == "Search")
-            {
-                OnBackToHomeClick(sender, new RoutedEventArgs());
-            }
-            return;
-        }
-
-        // Live vyhledávání při psaní (debounce 450 ms)
-        if (args.Reason == AutoSuggestionBoxTextChangeReason.UserInput)
-        {
-            _searchDebounceTimer?.Stop();
-            _searchDebounceTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(450) };
-            _searchDebounceTimer.Tick += (s, e) =>
-            {
-                _searchDebounceTimer?.Stop();
-                ExecuteSearch(sender.Text);
-            };
-            _searchDebounceTimer.Start();
-        }
+        // UpdateTextOnSelect="True" + TextMemberPath="QueryText" synchronizuje text při šipkách nahoru/dolů bez spuštění vyhledávání.
     }
 
-    private void SearchBox_KeyDown(object sender, Microsoft.UI.Xaml.Input.KeyRoutedEventArgs e)
+    private async void SearchBox_GotFocus(object sender, RoutedEventArgs e)
     {
-        if (e.Key == Windows.System.VirtualKey.Enter)
+        if (ViewModel == null || SearchBox == null) return;
+
+        // Otevřít návrhy historie při kliknutí do prázdného pole (pokud v poli již je text, neotevíráme popup při kliknutí, aby nic nerušilo označování textu myší)
+        if (!string.IsNullOrWhiteSpace(SearchBox.Text)) return;
+
+        _searchSuggestCts?.Cancel();
+        var cts = new System.Threading.CancellationTokenSource();
+        _searchSuggestCts = cts;
+
+        try
         {
-            _searchDebounceTimer?.Stop();
-            ExecuteSearch(SearchBox.Text);
-            e.Handled = true;
+            await Task.Delay(80, cts.Token);
+            if (cts.Token.IsCancellationRequested || SearchBox.FocusState == FocusState.Unfocused || !string.IsNullOrWhiteSpace(SearchBox.Text))
+                return;
+
+            int count = await ViewModel.UpdateSearchSuggestionsAsync(string.Empty, cts.Token);
+            if (!cts.Token.IsCancellationRequested && SearchBox.FocusState != FocusState.Unfocused && string.IsNullOrWhiteSpace(SearchBox.Text))
+            {
+                SearchBox.IsSuggestionListOpen = count > 0;
+            }
         }
+        catch (OperationCanceledException) { }
+        catch { }
+    }
+
+    private async void SearchBox_TextChanged(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args)
+    {
+        if (args.Reason != AutoSuggestionBoxTextChangeReason.UserInput || ViewModel == null) return;
+
+        _searchSuggestCts?.Cancel();
+        var cts = new System.Threading.CancellationTokenSource();
+        _searchSuggestCts = cts;
+
+        string currentText = sender.Text ?? string.Empty;
+
+        try
+        {
+            // Krátký debounce (150 ms) pro svižný našeptávač při psaní bez spouštění plného vyhledávání
+            await Task.Delay(string.IsNullOrWhiteSpace(currentText) ? 60 : 150, cts.Token);
+            if (cts.Token.IsCancellationRequested) return;
+
+            int count = await ViewModel.UpdateSearchSuggestionsAsync(currentText, cts.Token);
+            if (!cts.Token.IsCancellationRequested && sender.FocusState != FocusState.Unfocused)
+            {
+                sender.IsSuggestionListOpen = count > 0;
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch { }
     }
 
     private void ExecuteSearch(string? query)
     {
         if (string.IsNullOrWhiteSpace(query) || ViewModel == null) return;
-        _searchDebounceTimer?.Stop();
+        _searchSuggestCts?.Cancel();
+        if (SearchBox != null) SearchBox.IsSuggestionListOpen = false;
         ViewModel.SearchQuery = query.Trim();
         ViewModel.PerformSearchCommand.Execute(null);
 
@@ -1122,6 +1200,14 @@ public sealed partial class MainView : UserControl
         if (sender is FrameworkElement fe && fe.Tag is string period && ViewModel != null)
         {
             ViewModel.SelectRecapPeriodCommand.Execute(period);
+        }
+    }
+
+    private void OnProfileHistorySourceClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement fe && fe.Tag is string source && ViewModel != null)
+        {
+            _ = ViewModel.SelectProfileHistorySourceCommand.ExecuteAsync(source);
         }
     }
 

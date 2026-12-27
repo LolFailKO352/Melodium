@@ -42,6 +42,10 @@ public partial class MainViewModel : ObservableObject
     [ObservableProperty]
     public partial string SearchQuery { get; set; } = string.Empty;
 
+    public ObservableCollection<SearchSuggestionModel> SearchSuggestions { get; } = new();
+    private readonly List<string> _recentSearchQueries = new();
+    private const int MaxRecentSearches = 10;
+
     [ObservableProperty]
     public partial bool IsBusy { get; set; }
 
@@ -79,7 +83,26 @@ public partial class MainViewModel : ObservableObject
     public partial bool IsProfileLoading { get; set; }
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowProfileHistoryEmptyState))]
     public partial bool HasProfileHistory { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowProfileHistoryEmptyState))]
+    public partial bool IsProfileHistoryLoading { get; set; }
+
+    public bool ShowProfileHistoryEmptyState => !HasProfileHistory && !IsProfileHistoryLoading;
+
+    [ObservableProperty]
+    public partial string SelectedProfileHistorySource { get; set; } = "YouTubeMusic"; // YouTubeMusic, YouTube, Local
+
+    [ObservableProperty]
+    public partial string ProfileHistorySubtitle { get; set; } = "Skladby přehrávané v Melodiu i mimo aplikaci (mobil, web, TV, YouTube)";
+
+    [ObservableProperty]
+    public partial string ProfileHistoryEmptyMessage { get; set; } = "Zatím nebyla nalezena žádná historie přehrávání.";
+
+    private List<SongModel>? _cachedYtmHistory;
+    private List<SongModel>? _cachedYoutubeHistory;
 
     [ObservableProperty]
     public partial bool HasProfilePlaylists { get; set; }
@@ -268,7 +291,7 @@ public partial class MainViewModel : ObservableObject
     // --- Aktualizace aplikace ---
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(AppVersionDisplay))]
-    public partial string CurrentAppVersion { get; set; } = "2.1.1";
+    public partial string CurrentAppVersion { get; set; } = "2.1.2";
 
     public string AppVersionDisplay => $"Version {CurrentAppVersion} (Windows App SDK)";
 
@@ -1235,6 +1258,7 @@ public partial class MainViewModel : ObservableObject
         CurrentAppVersion = UpdateService.GetCurrentVersionDisplay();
 
         InitializeMoodFilters();
+        LoadRecentSearchQueries();
 
         // 1. Obnovení minulé relace přehrávání (poslední poslouchaná skladba a fronta)
         RestorePlaybackSession();
@@ -1947,6 +1971,130 @@ public partial class MainViewModel : ObservableObject
         await PlayQueueCurrentSongAsync();
     }
 
+    private void LoadRecentSearchQueries()
+    {
+        try
+        {
+            var saved = Preferences.Default.Get("RecentSearchQueries", new List<string>());
+            _recentSearchQueries.Clear();
+            if (saved != null)
+            {
+                foreach (var item in saved.Where(s => !string.IsNullOrWhiteSpace(s)).Take(MaxRecentSearches))
+                {
+                    if (!_recentSearchQueries.Any(x => string.Equals(x, item, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        _recentSearchQueries.Add(item.Trim());
+                    }
+                }
+            }
+        }
+        catch { }
+    }
+
+    public void RecordRecentSearch(string? query)
+    {
+        string trimmed = query?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(trimmed)) return;
+
+        _recentSearchQueries.RemoveAll(x => string.Equals(x, trimmed, StringComparison.OrdinalIgnoreCase));
+        _recentSearchQueries.Insert(0, trimmed);
+        if (_recentSearchQueries.Count > MaxRecentSearches)
+        {
+            _recentSearchQueries.RemoveRange(MaxRecentSearches, _recentSearchQueries.Count - MaxRecentSearches);
+        }
+
+        try
+        {
+            Preferences.Default.Set("RecentSearchQueries", _recentSearchQueries.ToList());
+        }
+        catch { }
+    }
+
+    public async Task<int> UpdateSearchSuggestionsAsync(string? query, System.Threading.CancellationToken cancellationToken = default)
+    {
+        string trimmed = query?.Trim() ?? string.Empty;
+        var merged = new List<SearchSuggestionModel>();
+        var seenQueries = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (string.IsNullOrEmpty(trimmed))
+        {
+            foreach (var recent in _recentSearchQueries.Take(6))
+            {
+                if (seenQueries.Add(recent))
+                {
+                    merged.Add(new SearchSuggestionModel
+                    {
+                        Kind = SearchSuggestionKind.History,
+                        QueryText = recent,
+                        Title = recent
+                    });
+                }
+            }
+        }
+        else
+        {
+            // Okamžitě předřadit až 2 odpovídající položky z nedávného vyhledávání
+            foreach (var recent in _recentSearchQueries
+                .Where(r => r.Contains(trimmed, StringComparison.OrdinalIgnoreCase))
+                .Take(2))
+            {
+                if (seenQueries.Add(recent))
+                {
+                    merged.Add(new SearchSuggestionModel
+                    {
+                        Kind = SearchSuggestionKind.History,
+                        QueryText = recent,
+                        Title = recent
+                    });
+                }
+            }
+        }
+
+        // Dotázat YouTube Music / Google našeptávač (u prázdného pole jen pokud jsme přihlášeni pro historii z účtu)
+        if (!string.IsNullOrEmpty(trimmed) || IsLoggedIn)
+        {
+            var remote = await _ytService.GetSearchSuggestionsAsync(trimmed, cancellationToken);
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return SearchSuggestions.Count;
+            }
+
+            foreach (var item in remote)
+            {
+                if (item.Kind == SearchSuggestionKind.Query || item.Kind == SearchSuggestionKind.History)
+                {
+                    if (seenQueries.Add(item.QueryText))
+                    {
+                        merged.Add(item);
+                    }
+                }
+                else
+                {
+                    merged.Add(item);
+                }
+
+                if (merged.Count >= 10) break;
+            }
+        }
+
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return SearchSuggestions.Count;
+        }
+
+        await MainThread.InvokeOnMainThreadAsync(() =>
+        {
+            if (cancellationToken.IsCancellationRequested) return;
+            SearchSuggestions.Clear();
+            foreach (var item in merged)
+            {
+                SearchSuggestions.Add(item);
+            }
+        });
+
+        return merged.Count;
+    }
+
     [RelayCommand]
     private async Task PerformSearchAsync()
     {
@@ -1959,6 +2107,10 @@ public partial class MainViewModel : ObservableObject
 
         string query = SearchQuery.Trim();
         _lastNavigatedSearchQuery = query;
+        if (recordHistory)
+        {
+            RecordRecentSearch(query);
+        }
 
         MainThread.BeginInvokeOnMainThread(() =>
         {
@@ -3962,7 +4114,8 @@ public partial class MainViewModel : ObservableObject
                 ApplyAccountProfileToUi(profile);
             }
 
-            var historyTask = _ytService.GetAccountHistoryAsync();
+            var historyTask = _ytService.GetAccountHistoryAsync(60);
+            var youtubeHistoryTask = _ytService.GetYouTubeWatchHistoryAsync(60);
             var libraryPlaylistsTask = LibraryPlaylists.Count > 0
                 ? Task.FromResult(LibraryPlaylists.ToList())
                 : _ytService.GetLibraryPlaylistsAsync();
@@ -3971,12 +4124,16 @@ public partial class MainViewModel : ObservableObject
                 : Task.FromResult(new List<PlaylistModel>());
             var recapTask = _ytService.GetRecapPlaylistsAsync(profile?.RecapBrowseId);
 
-            await Task.WhenAll(historyTask, libraryPlaylistsTask, channelPlaylistsTask, recapTask);
+            await Task.WhenAll(historyTask, youtubeHistoryTask, libraryPlaylistsTask, channelPlaylistsTask, recapTask);
 
             var history = await historyTask;
+            var ytHistory = await youtubeHistoryTask;
             var libPlaylists = await libraryPlaylistsTask;
             var chPlaylists = await channelPlaylistsTask;
             var recapPlaylists = await recapTask;
+
+            _cachedYtmHistory = history;
+            _cachedYoutubeHistory = ytHistory;
 
             // Sloučit vlastní playlisty (kanál + upravitelné z knihovny)
             var mergedUserPlaylists = new List<PlaylistModel>();
@@ -4008,9 +4165,11 @@ public partial class MainViewModel : ObservableObject
 
             MainThread.BeginInvokeOnMainThread(() =>
             {
-                UserProfile.RecentHistory.Clear();
-                foreach (var h in history.Take(25)) UserProfile.RecentHistory.Add(h);
-                HasProfileHistory = UserProfile.RecentHistory.Count > 0;
+                if (SelectedProfileHistorySource == "YouTubeMusic" && history.Count == 0 && ytHistory.Count > 0)
+                {
+                    SelectedProfileHistorySource = "YouTube";
+                }
+                ApplySelectedProfileHistoryToUi();
 
                 UserProfile.UserPlaylists.Clear();
                 foreach (var up in mergedUserPlaylists) UserProfile.UserPlaylists.Add(up);
@@ -4036,6 +4195,105 @@ public partial class MainViewModel : ObservableObject
         }
     }
 
+    private void ApplySelectedProfileHistoryToUi()
+    {
+        List<SongModel> items = SelectedProfileHistorySource switch
+        {
+            "YouTube" => _cachedYoutubeHistory ?? new List<SongModel>(),
+            "Local" => _recapStatsService.GetRecentHistory(60),
+            _ => _cachedYtmHistory ?? new List<SongModel>()
+        };
+
+        UserProfile.RecentHistory.Clear();
+        foreach (var h in items.Take(60))
+        {
+            UserProfile.RecentHistory.Add(h);
+        }
+
+        HasProfileHistory = UserProfile.RecentHistory.Count > 0;
+
+        ProfileHistorySubtitle = SelectedProfileHistorySource switch
+        {
+            "YouTube" => items.Count > 0
+                ? $"Historie sledování z YouTube napříč všemi zařízeními • {items.Count} položek"
+                : "Historie sledování z klasického YouTube (mobil, web, TV)",
+            "Local" => items.Count > 0
+                ? $"Lokální historie přehrávání přímo v Melodiu • {items.Count} skladeb"
+                : "Lokální historie přehrávání v této aplikaci",
+            _ => items.Count > 0
+                ? $"YouTube Music historie ze všech zařízení (mobil, web, TV, Melodium) • {items.Count} skladeb"
+                : "YouTube Music historie ze všech zařízení připojených ke stejnému účtu"
+        };
+
+        ProfileHistoryEmptyMessage = SelectedProfileHistorySource switch
+        {
+            "YouTube" => "Na účtu nebyla nalezena žádná YouTube historie sledování (zkontroluj, zda není na Google účtu pozastavena historie sledování).",
+            "Local" => "V Melodiu zatím nemáš žádnou uloženou historii přehrávání.",
+            _ => "V historii YouTube Music zatím nejsou žádné skladby. Zkus přepnout na záložku YouTube nebo zkontroluj historii sledování na Google účtu."
+        };
+    }
+
+    [RelayCommand]
+    public async Task SelectProfileHistorySourceAsync(string? source)
+    {
+        if (string.IsNullOrWhiteSpace(source)) return;
+        SelectedProfileHistorySource = source;
+
+        if (source == "Local")
+        {
+            MainThread.BeginInvokeOnMainThread(ApplySelectedProfileHistoryToUi);
+            return;
+        }
+
+        bool needsFetch = (source == "YouTubeMusic" && _cachedYtmHistory == null)
+                       || (source == "YouTube" && _cachedYoutubeHistory == null);
+
+        if (!needsFetch)
+        {
+            MainThread.BeginInvokeOnMainThread(ApplySelectedProfileHistoryToUi);
+            return;
+        }
+
+        await RefreshProfileHistoryAsync();
+    }
+
+    [RelayCommand]
+    public async Task RefreshProfileHistoryAsync()
+    {
+        if (SelectedProfileHistorySource == "Local")
+        {
+            MainThread.BeginInvokeOnMainThread(ApplySelectedProfileHistoryToUi);
+            return;
+        }
+
+        if (!IsLoggedIn || IsProfileHistoryLoading) return;
+
+        MainThread.BeginInvokeOnMainThread(() => IsProfileHistoryLoading = true);
+        try
+        {
+            await _ytService.EnsureInitializedAsync();
+
+            if (SelectedProfileHistorySource == "YouTube")
+            {
+                _cachedYoutubeHistory = await _ytService.GetYouTubeWatchHistoryAsync(60);
+            }
+            else
+            {
+                _cachedYtmHistory = await _ytService.GetAccountHistoryAsync(60);
+            }
+
+            MainThread.BeginInvokeOnMainThread(ApplySelectedProfileHistoryToUi);
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[RefreshProfileHistoryAsync] Chyba: {ex.Message}");
+        }
+        finally
+        {
+            MainThread.BeginInvokeOnMainThread(() => IsProfileHistoryLoading = false);
+        }
+    }
+
     [RelayCommand]
     private async Task LogoutAsync()
     {
@@ -4054,6 +4312,9 @@ public partial class MainViewModel : ObservableObject
             UserProfileName = "Nepřihlášen";
             UserAvatarUrl = null;
             UserProfile = new UserProfileModel();
+            _cachedYtmHistory = null;
+            _cachedYoutubeHistory = null;
+            SelectedProfileHistorySource = "YouTubeMusic";
             HasProfileHistory = false;
             HasProfilePlaylists = false;
             HasProfileRecapPlaylists = false;

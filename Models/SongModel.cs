@@ -12,6 +12,11 @@ namespace Melodium.Models
         public string? ThumbnailUrl { get; set; }
         public string? Duration { get; set; }
         public string? SetVideoId { get; set; }
+        public string? HistoryGroup { get; set; }
+        public string? SourceBadge { get; set; }
+
+        public bool HasHistoryGroup => !string.IsNullOrWhiteSpace(HistoryGroup);
+        public bool HasSourceBadge => !string.IsNullOrWhiteSpace(SourceBadge);
 
         [ObservableProperty]
         public partial bool CanEdit { get; set; }

@@ -497,30 +497,32 @@
             
             <!-- Left: Back & Forward Navigation Buttons, Refresh Button & Brand Badge -->
             <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="12,0,12,0" Spacing="6">
-                <Button x:Name="TitleBarBackButton"
-                        Style="{StaticResource TitleBarIconButtonStyle}"
-                        Click="OnTitleBarBackClick"
-                        ToolTipService.ToolTip="{x:Bind ViewModel.TextBack, Mode=OneWay}"
-                        IsEnabled="{x:Bind ViewModel.CanGoBack, Mode=OneWay}">
-                    <FontIcon Glyph="&#xE72B;" FontSize="12" Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
-                </Button>
-                <Button x:Name="TitleBarForwardButton"
-                        Style="{StaticResource TitleBarIconButtonStyle}"
-                        Click="OnTitleBarForwardClick"
-                        ToolTipService.ToolTip="{x:Bind ViewModel.TextForward, Mode=OneWay}"
-                        IsEnabled="{x:Bind ViewModel.CanGoForward, Mode=OneWay}">
-                    <FontIcon Glyph="&#xE72A;" FontSize="12" Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
-                </Button>
-                <Button x:Name="TitleBarReloadButton"
-                        Style="{StaticResource TitleBarIconButtonStyle}"
-                        Click="OnTitleBarReloadClick"
-                        ToolTipService.ToolTip="Obnovit (F5)">
-                    <FontIcon x:Name="TitleBarReloadIcon" Glyph="&#xE72C;" FontSize="12" Foreground="{ThemeResource TextFillColorPrimaryBrush}" RenderTransformOrigin="0.5,0.5">
-                        <FontIcon.RenderTransform>
-                            <RotateTransform x:Name="TitleBarReloadIconRotation" Angle="0" />
-                        </FontIcon.RenderTransform>
-                    </FontIcon>
-                </Button>
+                <StackPanel x:Name="TitleBarNavButtons" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                    <Button x:Name="TitleBarBackButton"
+                            Style="{StaticResource TitleBarIconButtonStyle}"
+                            Click="OnTitleBarBackClick"
+                            ToolTipService.ToolTip="{x:Bind ViewModel.TextBack, Mode=OneWay}"
+                            IsEnabled="{x:Bind ViewModel.CanGoBack, Mode=OneWay}">
+                        <FontIcon Glyph="&#xE72B;" FontSize="12" Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                    </Button>
+                    <Button x:Name="TitleBarForwardButton"
+                            Style="{StaticResource TitleBarIconButtonStyle}"
+                            Click="OnTitleBarForwardClick"
+                            ToolTipService.ToolTip="{x:Bind ViewModel.TextForward, Mode=OneWay}"
+                            IsEnabled="{x:Bind ViewModel.CanGoForward, Mode=OneWay}">
+                        <FontIcon Glyph="&#xE72A;" FontSize="12" Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                    </Button>
+                    <Button x:Name="TitleBarReloadButton"
+                            Style="{StaticResource TitleBarIconButtonStyle}"
+                            Click="OnTitleBarReloadClick"
+                            ToolTipService.ToolTip="Obnovit (F5)">
+                        <FontIcon x:Name="TitleBarReloadIcon" Glyph="&#xE72C;" FontSize="12" Foreground="{ThemeResource TextFillColorPrimaryBrush}" RenderTransformOrigin="0.5,0.5">
+                            <FontIcon.RenderTransform>
+                                <RotateTransform x:Name="TitleBarReloadIconRotation" Angle="0" />
+                            </FontIcon.RenderTransform>
+                        </FontIcon>
+                    </Button>
+                </StackPanel>
                 
                 <StackPanel Orientation="Horizontal" Spacing="8" Margin="4,0,0,0" VerticalAlignment="Center">
                     <Border Width="26" Height="26" CornerRadius="7" Background="{StaticResource MelodiumAccentBrush}">
@@ -530,25 +532,48 @@
                 </StackPanel>
             </StackPanel>
 
-            <!-- Center: Microsoft Store Global Pill SearchBox -->
+            <!-- Center: Microsoft Store Global Pill SearchBox with Autocomplete Suggestions -->
             <AutoSuggestBox
                 Grid.Column="1"
                 x:Name="SearchBox"
                 PlaceholderText="{x:Bind ViewModel.TextSearchPlaceholder, Mode=OneWay}"
                 Text="{x:Bind ViewModel.SearchQuery, Mode=TwoWay}"
+                ItemsSource="{x:Bind ViewModel.SearchSuggestions, Mode=OneWay}"
+                TextMemberPath="QueryText"
+                UpdateTextOnSelect="True"
+                MaxSuggestionListHeight="420"
                 QueryIcon="Find"
                 QuerySubmitted="SearchBox_QuerySubmitted"
                 TextChanged="SearchBox_TextChanged"
-                KeyDown="SearchBox_KeyDown"
+                SuggestionChosen="SearchBox_SuggestionChosen"
+                GotFocus="SearchBox_GotFocus"
                 HorizontalAlignment="Center"
                 VerticalAlignment="Center"
                 Width="480"
                 Height="34"
-                CornerRadius="17" />
+                CornerRadius="17">
+                <AutoSuggestBox.ItemTemplate>
+                    <DataTemplate x:DataType="models:SearchSuggestionModel">
+                        <Grid ColumnDefinitions="Auto, *" Padding="2,4" ColumnSpacing="10" VerticalAlignment="Center">
+                            <Grid Grid.Column="0" Width="28" Height="28" Visibility="{x:Bind ShowGlyphIcon, Converter={StaticResource BoolToVis}}">
+                                <FontIcon Glyph="{x:Bind IconGlyph}" FontSize="14" Foreground="{ThemeResource TextFillColorSecondaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                            </Grid>
+                            <Border Grid.Column="0" Width="34" Height="34" CornerRadius="6" Visibility="{x:Bind HasThumbnail, Converter={StaticResource BoolToVis}}">
+                                <Image Source="{x:Bind ThumbnailUrl}" Width="34" Height="34" Stretch="UniformToFill" />
+                            </Border>
+                            <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="1">
+                                <TextBlock Text="{x:Bind Title}" FontSize="13" TextTrimming="CharacterEllipsis" MaxLines="1" />
+                                <TextBlock Text="{x:Bind Subtitle}" FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis" MaxLines="1" Visibility="{x:Bind HasSubtitle, Converter={StaticResource BoolToVis}}" />
+                            </StackPanel>
+                        </Grid>
+                    </DataTemplate>
+                </AutoSuggestBox.ItemTemplate>
+            </AutoSuggestBox>
 
             <!-- Right: User Account Avatar & Window Caption Area Clearance -->
             <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,140,0" Spacing="8">
-                <Button Style="{StaticResource TitleBarIconButtonStyle}"
+                <Button x:Name="TitleBarAccountButton"
+                        Style="{StaticResource TitleBarIconButtonStyle}"
                         ToolTipService.ToolTip="{x:Bind ViewModel.UserAccountTooltip, Mode=OneWay}">
                     <Button.Flyout>
                         <MenuFlyout>
@@ -2981,6 +3006,110 @@
                                         </StackPanel>
                                     </Border>
 
+                                    <!-- Cross-Device Listening History Card (YouTube Music, YouTube & Melodium) -->
+                                    <Border CornerRadius="14" Padding="22" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{StaticResource MelodiumCardBorderBrush}" BorderThickness="1">
+                                        <StackPanel Spacing="14">
+                                            <Grid ColumnDefinitions="*, Auto">
+                                                <StackPanel Grid.Column="0" Spacing="2">
+                                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                                        <FontIcon Glyph="&#xE81C;" FontSize="18" Foreground="{StaticResource MelodiumAccentBrush}" VerticalAlignment="Center" />
+                                                        <TextBlock Text="Historie přehrávání (všechna zařízení)" FontSize="20" FontWeight="Bold" />
+                                                    </StackPanel>
+                                                    <TextBlock Text="{x:Bind ViewModel.ProfileHistorySubtitle, Mode=OneWay}" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
+                                                </StackPanel>
+
+                                                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                                    <Button Style="{StaticResource MoodChipButtonStyle}" Tag="YouTubeMusic" Click="OnProfileHistorySourceClick"
+                                                            Background="{x:Bind ViewModel.SelectedProfileHistorySource, Mode=OneWay, Converter={StaticResource StringToChipBg}, ConverterParameter='YouTubeMusic'}"
+                                                            BorderBrush="{x:Bind ViewModel.SelectedProfileHistorySource, Mode=OneWay, Converter={StaticResource StringToChipBorder}, ConverterParameter='YouTubeMusic'}">
+                                                        <TextBlock Text="YouTube Music" FontSize="12" Foreground="{x:Bind ViewModel.SelectedProfileHistorySource, Mode=OneWay, Converter={StaticResource StringToChipFg}, ConverterParameter='YouTubeMusic'}" />
+                                                    </Button>
+                                                    <Button Style="{StaticResource MoodChipButtonStyle}" Tag="YouTube" Click="OnProfileHistorySourceClick"
+                                                            Background="{x:Bind ViewModel.SelectedProfileHistorySource, Mode=OneWay, Converter={StaticResource StringToChipBg}, ConverterParameter='YouTube'}"
+                                                            BorderBrush="{x:Bind ViewModel.SelectedProfileHistorySource, Mode=OneWay, Converter={StaticResource StringToChipBorder}, ConverterParameter='YouTube'}">
+                                                        <TextBlock Text="YouTube" FontSize="12" Foreground="{x:Bind ViewModel.SelectedProfileHistorySource, Mode=OneWay, Converter={StaticResource StringToChipFg}, ConverterParameter='YouTube'}" />
+                                                    </Button>
+                                                    <Button Style="{StaticResource MoodChipButtonStyle}" Tag="Local" Click="OnProfileHistorySourceClick"
+                                                            Background="{x:Bind ViewModel.SelectedProfileHistorySource, Mode=OneWay, Converter={StaticResource StringToChipBg}, ConverterParameter='Local'}"
+                                                            BorderBrush="{x:Bind ViewModel.SelectedProfileHistorySource, Mode=OneWay, Converter={StaticResource StringToChipBorder}, ConverterParameter='Local'}">
+                                                        <TextBlock Text="Melodium" FontSize="12" Foreground="{x:Bind ViewModel.SelectedProfileHistorySource, Mode=OneWay, Converter={StaticResource StringToChipFg}, ConverterParameter='Local'}" />
+                                                    </Button>
+                                                    <Button Command="{x:Bind ViewModel.RefreshProfileHistoryCommand}"
+                                                            Width="34" Height="34" CornerRadius="17" Padding="0"
+                                                            ToolTipService.ToolTip="Obnovit historii">
+                                                        <FontIcon Glyph="&#xE72C;" FontSize="12" />
+                                                    </Button>
+                                                </StackPanel>
+                                            </Grid>
+
+                                            <ProgressBar IsIndeterminate="True" Height="2" Visibility="{x:Bind ViewModel.IsProfileHistoryLoading, Mode=OneWay, Converter={StaticResource BoolToVis}}" />
+
+                                            <Border Background="{ThemeResource LayerFillColorDefaultBrush}" CornerRadius="8" Padding="14"
+                                                    Visibility="{x:Bind ViewModel.ShowProfileHistoryEmptyState, Mode=OneWay, Converter={StaticResource BoolToVis}}">
+                                                <TextBlock Text="{x:Bind ViewModel.ProfileHistoryEmptyMessage, Mode=OneWay}"
+                                                           FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
+                                            </Border>
+
+                                            <ScrollViewer MaxHeight="520" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                                                          Visibility="{x:Bind ViewModel.HasProfileHistory, Mode=OneWay, Converter={StaticResource BoolToVis}}">
+                                                <ItemsRepeater ItemsSource="{x:Bind ViewModel.UserProfile.RecentHistory, Mode=OneWay}" Margin="0,0,8,0">
+                                                    <ItemsRepeater.Layout>
+                                                        <StackLayout Orientation="Vertical" Spacing="4" />
+                                                    </ItemsRepeater.Layout>
+                                                    <ItemsRepeater.ItemTemplate>
+                                                        <DataTemplate x:DataType="models:SongModel">
+                                                            <Button Style="{StaticResource MediaCardButtonStyle}"
+                                                                    HorizontalAlignment="Stretch"
+                                                                    HorizontalContentAlignment="Stretch"
+                                                                    Tag="{x:Bind}" DataContext="{x:Bind}"
+                                                                    Click="OnSongCardClick"
+                                                                    Padding="10,6" CornerRadius="8">
+                                                                <Button.ContextFlyout>
+                                                                    <MenuFlyout>
+                                                                        <MenuFlyoutItem Text="{x:Bind services:Loc.Instance.TextPlay, Mode=OneWay}" Icon="Play" CommandParameter="{x:Bind}" Click="OnSongContextPlayClick" />
+                                                                        <MenuFlyoutItem Text="{x:Bind services:Loc.Instance.TextStartMix, Mode=OneWay}" Icon="Audio" CommandParameter="{x:Bind}" Click="OnSongContextStartMixClick" />
+                                                                        <MenuFlyoutItem Text="{x:Bind services:Loc.Instance.TextPlayNext, Mode=OneWay}" Icon="Add" CommandParameter="{x:Bind}" Click="OnSongContextPlayNextClick" />
+                                                                        <MenuFlyoutItem Text="{x:Bind services:Loc.Instance.TextAddToQueue, Mode=OneWay}" Icon="Add" CommandParameter="{x:Bind}" Click="OnSongContextAddToQueueClick" />
+                                                                        <MenuFlyoutItem Text="{x:Bind services:Loc.Instance.TextSaveToPlaylist, Mode=OneWay}" Icon="Add" CommandParameter="{x:Bind}" Click="OnSongContextAddToPlaylistClick" />
+                                                                        <MenuFlyoutSeparator />
+                                                                        <MenuFlyoutItem Text="{x:Bind services:Loc.Instance.TextGoToArtist, Mode=OneWay}" Icon="Contact" CommandParameter="{x:Bind}" Click="OnSongContextOpenArtistClick" />
+                                                                        <MenuFlyoutSubItem Text="{x:Bind services:Loc.Instance.TextShare, Mode=OneWay}">
+                                                                            <MenuFlyoutSubItem.Icon>
+                                                                                <FontIcon Glyph="&#xE72D;" />
+                                                                            </MenuFlyoutSubItem.Icon>
+                                                                            <MenuFlyoutItem Text="{x:Bind services:Loc.Instance.TextCopyYtMusicLink, Mode=OneWay}" Icon="Link" CommandParameter="{x:Bind}" Click="OnSongContextShareYtMusicClick" />
+                                                                            <MenuFlyoutItem Text="{x:Bind services:Loc.Instance.TextCopyYoutubeLink, Mode=OneWay}" Icon="Copy" CommandParameter="{x:Bind}" Click="OnSongContextShareYoutubeClick" />
+                                                                        </MenuFlyoutSubItem>
+                                                                    </MenuFlyout>
+                                                                </Button.ContextFlyout>
+                                                                <Grid ColumnDefinitions="48, *, Auto, Auto" VerticalAlignment="Center">
+                                                                    <Border Grid.Column="0" CornerRadius="6">
+                                                                        <Image Source="{x:Bind ThumbnailUrl}" Stretch="UniformToFill" Width="44" Height="44" />
+                                                                    </Border>
+                                                                    <StackPanel Grid.Column="1" Margin="14,0,10,0" VerticalAlignment="Center">
+                                                                        <TextBlock Text="{x:Bind Title}" FontWeight="SemiBold" FontSize="13" TextTrimming="CharacterEllipsis" MaxLines="1" />
+                                                                        <TextBlock Text="{x:Bind Artist}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" FontSize="12" Margin="0,2,0,0" TextTrimming="CharacterEllipsis" Tapped="OnSongArtistTapped" Tag="{x:Bind}" ToolTipService.ToolTip="{x:Bind services:Loc.Instance.TextGoToArtist, Mode=OneWay}" />
+                                                                    </StackPanel>
+                                                                    <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center" Margin="0,0,8,0">
+                                                                        <Border Background="#16FFFFFF" BorderBrush="#26FFFFFF" BorderThickness="1" CornerRadius="10" Padding="8,2"
+                                                                                Visibility="{x:Bind HasHistoryGroup, Converter={StaticResource BoolToVis}}">
+                                                                            <TextBlock Text="{x:Bind HistoryGroup}" FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                                                        </Border>
+                                                                        <Border Background="#1628C6D0" BorderBrush="#3528C6D0" BorderThickness="1" CornerRadius="10" Padding="8,2"
+                                                                                Visibility="{x:Bind HasSourceBadge, Converter={StaticResource BoolToVis}}">
+                                                                            <TextBlock Text="{x:Bind SourceBadge}" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource MelodiumAccentBrush}" />
+                                                                        </Border>
+                                                                    </StackPanel>
+                                                                    <FontIcon Grid.Column="3" Glyph="&#xE768;" FontSize="13" Foreground="{ThemeResource AccentFillColorDefaultBrush}" VerticalAlignment="Center" Margin="4,0" />
+                                                                </Grid>
+                                                            </Button>
+                                                        </DataTemplate>
+                                                    </ItemsRepeater.ItemTemplate>
+                                                </ItemsRepeater>
+                                            </ScrollViewer>
+                                        </StackPanel>
+                                    </Border>
+
                                     <!-- Google Recap Playlists Section -->
                                     <StackPanel Spacing="14" Visibility="{x:Bind ViewModel.HasProfileRecapPlaylists, Mode=OneWay, Converter={StaticResource BoolToVis}}">
                                         <StackPanel Orientation="Horizontal" Spacing="8">
@@ -3033,55 +3162,6 @@
                                                                 <TextBlock Text="{x:Bind Title}" FontWeight="SemiBold" FontSize="13" TextTrimming="CharacterEllipsis" />
                                                                 <TextBlock Text="{x:Bind Creator}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" FontSize="11" Margin="0,2,0,0" TextTrimming="CharacterEllipsis" />
                                                             </StackPanel>
-                                                        </Grid>
-                                                    </Button>
-                                                </DataTemplate>
-                                            </ItemsRepeater.ItemTemplate>
-                                        </ItemsRepeater>
-                                    </StackPanel>
-
-                                    <!-- Recently Played History from Google Account -->
-                                    <StackPanel Spacing="14" Visibility="{x:Bind ViewModel.HasProfileHistory, Mode=OneWay, Converter={StaticResource BoolToVis}}">
-                                        <TextBlock Text="Nedávno přehráno (Historie účtu)" FontSize="20" FontWeight="Bold" />
-                                        <ItemsRepeater ItemsSource="{x:Bind ViewModel.UserProfile.RecentHistory, Mode=OneWay}">
-                                            <ItemsRepeater.Layout>
-                                                <StackLayout Orientation="Vertical" Spacing="4" />
-                                            </ItemsRepeater.Layout>
-                                            <ItemsRepeater.ItemTemplate>
-                                                <DataTemplate x:DataType="models:SongModel">
-                                                    <Button Style="{StaticResource MediaCardButtonStyle}"
-                                                            HorizontalAlignment="Stretch"
-                                                            HorizontalContentAlignment="Stretch"
-                                                            Tag="{x:Bind}" DataContext="{x:Bind}"
-                                                            Click="OnSongCardClick"
-                                                            Padding="10,6" CornerRadius="8">
-                                                        <Button.ContextFlyout>
-                                                            <MenuFlyout>
-                                                                <MenuFlyoutItem Text="{x:Bind services:Loc.Instance.TextPlay, Mode=OneWay}" Icon="Play" CommandParameter="{x:Bind}" Click="OnSongContextPlayClick" />
-                                                                <MenuFlyoutItem Text="{x:Bind services:Loc.Instance.TextStartMix, Mode=OneWay}" Icon="Audio" CommandParameter="{x:Bind}" Click="OnSongContextStartMixClick" />
-                                                                <MenuFlyoutItem Text="{x:Bind services:Loc.Instance.TextPlayNext, Mode=OneWay}" Icon="Add" CommandParameter="{x:Bind}" Click="OnSongContextPlayNextClick" />
-                                                                <MenuFlyoutItem Text="{x:Bind services:Loc.Instance.TextAddToQueue, Mode=OneWay}" Icon="Add" CommandParameter="{x:Bind}" Click="OnSongContextAddToQueueClick" />
-                                                                <MenuFlyoutItem Text="{x:Bind services:Loc.Instance.TextSaveToPlaylist, Mode=OneWay}" Icon="Add" CommandParameter="{x:Bind}" Click="OnSongContextAddToPlaylistClick" />
-                                                                <MenuFlyoutSeparator />
-                                                                <MenuFlyoutItem Text="{x:Bind services:Loc.Instance.TextGoToArtist, Mode=OneWay}" Icon="Contact" CommandParameter="{x:Bind}" Click="OnSongContextOpenArtistClick" />
-                                                                        <MenuFlyoutSubItem Text="{x:Bind services:Loc.Instance.TextShare, Mode=OneWay}">
-                                                                            <MenuFlyoutSubItem.Icon>
-                                                                                <FontIcon Glyph="&#xE72D;" />
-                                                                            </MenuFlyoutSubItem.Icon>
-                                                                            <MenuFlyoutItem Text="{x:Bind services:Loc.Instance.TextCopyYtMusicLink, Mode=OneWay}" Icon="Link" CommandParameter="{x:Bind}" Click="OnSongContextShareYtMusicClick" />
-                                                                            <MenuFlyoutItem Text="{x:Bind services:Loc.Instance.TextCopyYoutubeLink, Mode=OneWay}" Icon="Copy" CommandParameter="{x:Bind}" Click="OnSongContextShareYoutubeClick" />
-                                                                        </MenuFlyoutSubItem>
-                                                            </MenuFlyout>
-                                                        </Button.ContextFlyout>
-                                                        <Grid ColumnDefinitions="48, *, Auto" VerticalAlignment="Center">
-                                                            <Border Grid.Column="0" CornerRadius="6">
-                                                                <Image Source="{x:Bind ThumbnailUrl}" Stretch="UniformToFill" Width="44" Height="44" />
-                                                            </Border>
-                                                            <StackPanel Grid.Column="1" Margin="14,0,0,0" VerticalAlignment="Center">
-                                                                <TextBlock Text="{x:Bind Title}" FontWeight="SemiBold" FontSize="13" TextTrimming="CharacterEllipsis" MaxLines="1" />
-                                                                <TextBlock Text="{x:Bind Artist}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" FontSize="12" Margin="0,2,0,0" TextTrimming="CharacterEllipsis" Tapped="OnSongArtistTapped" Tag="{x:Bind}" ToolTipService.ToolTip="{x:Bind services:Loc.Instance.TextGoToArtist, Mode=OneWay}" />
-                                                            </StackPanel>
-                                                            <FontIcon Grid.Column="2" Glyph="&#xE768;" FontSize="13" Foreground="{ThemeResource AccentFillColorDefaultBrush}" VerticalAlignment="Center" Margin="12,0,4,0" />
                                                         </Grid>
                                                     </Button>
                                                 </DataTemplate>
@@ -3449,7 +3529,7 @@
             <!-- Left: Enlarged Album Art (controls stay in the docked regular player bar below) -->
             <Grid Grid.Column="0" RowDefinitions="Auto, *">
                 <!-- Close Fullscreen Button -->
-                <Button Grid.Row="0" Command="{x:Bind ViewModel.ToggleFullScreenPlayerCommand}"
+                <Button x:Name="FullScreenCloseButton" Grid.Row="0" Command="{x:Bind ViewModel.ToggleFullScreenPlayerCommand}"
                         Width="40" Height="40" CornerRadius="20" Padding="0"
                         Background="#14FFFFFF" BorderBrush="#20FFFFFF" BorderThickness="1"
                         HorizontalAlignment="Left" ToolTipService.ToolTip="{x:Bind services:Loc.Instance.TextCloseFullScreen, Mode=OneWay}">

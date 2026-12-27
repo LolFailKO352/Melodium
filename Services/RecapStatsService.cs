@@ -368,6 +368,47 @@ public class RecapStatsService
         };
     }
 
+    public List<SongModel> GetRecentHistory(int maxItems = 60)
+    {
+        List<ListeningEventRecord> snapshot;
+        lock (_lock)
+        {
+            snapshot = _events.ToList();
+        }
+
+        var result = new List<SongModel>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var today = DateTime.Now.Date;
+
+        foreach (var ev in snapshot.OrderByDescending(e => e.StartedAtUtc))
+        {
+            if (string.IsNullOrWhiteSpace(ev.VideoId)) continue;
+            if (!seen.Add(ev.VideoId)) continue;
+
+            var localTime = ev.StartedAtUtc.ToLocalTime();
+            string dateLabel = localTime.Date == today
+                ? $"Dnes • {localTime:HH:mm}"
+                : localTime.Date == today.AddDays(-1)
+                    ? $"Včera • {localTime:HH:mm}"
+                    : $"{localTime:d. M.} • {localTime:HH:mm}";
+
+            result.Add(new SongModel
+            {
+                VideoId = ev.VideoId,
+                Title = string.IsNullOrWhiteSpace(ev.Title) ? "Neznámá skladba" : ev.Title,
+                Artist = string.IsNullOrWhiteSpace(ev.Artist) ? "Neznámý interpret" : ev.Artist,
+                ArtistId = ev.ArtistId,
+                ThumbnailUrl = ev.ThumbnailUrl,
+                HistoryGroup = dateLabel,
+                SourceBadge = "Melodium"
+            });
+
+            if (result.Count >= maxItems) break;
+        }
+
+        return result;
+    }
+
     private static int ComputeDayStreak(List<ListeningEventRecord> events)
     {
         var days = events

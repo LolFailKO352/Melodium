@@ -3,6 +3,26 @@
 All notable changes to **Melodium** are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
+## [2.1.2] – 2026-12-27
+
+### 🔍 Search Autocomplete & Mouse Text Selection Fix
+- **Live Search Suggestions (YouTube Music / Google Style)**:
+  - Replaced automatic search-while-typing with a fast, responsive autocomplete dropdown (`music/get_search_suggestions` with Google/YouTube fallback) that suggests queries, search history, and direct songs, artists, albums, and playlists with thumbnails.
+  - Full search now runs cleanly when pressing **Enter**, clicking the search icon, or selecting a suggestion; clicking a direct song/artist/album/playlist suggestion opens or plays it immediately.
+  - Persists recent local search queries so previous searches appear right away when focusing an empty search bar.
+- **Fixed Mouse Text Selection in Search Box**:
+  - Configured `InputNonClientPointerSource` passthrough regions (`NonClientRegionKind.Passthrough`) for interactive controls inside the custom TitleBar (`SearchBox`, navigation buttons, account menu), properly scaled by `RasterizationScale` on resize and DPI changes.
+  - Drag-selecting text, double-clicking words, and right-clicking Cut/Copy/Paste inside the search box now work seamlessly without triggering window dragging.
+
+### 🕒 Cross-Device Listening History in User Profile
+- **Prominent Multi-Source History Card**:
+  - Upgraded the User Profile tab with a dedicated **Historie přehrávání (všechna zařízení)** card showing tracks played both inside Melodium and outside the app (mobile, web browser, Smart TV, Xbox, YouTube).
+  - Added source switcher chips for **YouTube Music** (`FEmusic_history` with multi-page continuation & `FEmusic_listen_again` fallback), **YouTube** (`www.youtube.com` `FEhistory` watch history), and local **Melodium** playback history, complete with date/source badges, manual refresh, and full right-click actions including Share Link.
+
+### 🛠️ Version & Installer Maintenance
+- Bumped application version to **2.1.2** (`2.1.2.0`) across `Melodium.csproj`, `app.manifest`, WiX MSI installer (`Package.wxs`), `build-installer.ps1`, and `UpdateService`.
+
+---
 ## [2.1.1] – 2026-12-23
 
 ### 🔗 Song Link Sharing in Context Menus

@@ -62,6 +62,15 @@ public sealed partial class MainWindow : Window
         // Assign ViewModel DataContext
         MainContent.DataContext = ViewModel;
         MainContent.MouseSideButtonHandled += SuppressNextAppCommand;
+        MainContent.TitleBarRegionsChanged += ScheduleUpdateTitleBarPassthroughRegions;
+        MainContent.Loaded += (s, e) =>
+        {
+            if (MainContent.XamlRoot != null)
+            {
+                MainContent.XamlRoot.Changed += (_, _) => ScheduleUpdateTitleBarPassthroughRegions();
+            }
+            ScheduleUpdateTitleBarPassthroughRegions();
+        };
 
         // Custom TitleBar setup
         ExtendsContentIntoTitleBar = true;
@@ -100,7 +109,59 @@ public sealed partial class MainWindow : Window
         AppWindow.Changed += (s, e) =>
         {
             _updateTrayStateAction?.Invoke();
+            if (e.DidSizeChange || e.DidPresenterChange || e.DidPositionChange)
+            {
+                ScheduleUpdateTitleBarPassthroughRegions();
+            }
         };
+    }
+
+    private void ScheduleUpdateTitleBarPassthroughRegions()
+    {
+        try
+        {
+            DispatcherQueue?.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, UpdateTitleBarPassthroughRegions);
+        }
+        catch { }
+    }
+
+    private void UpdateTitleBarPassthroughRegions()
+    {
+        try
+        {
+            if (AppWindow == null || MainContent?.XamlRoot == null) return;
+
+            double scale = MainContent.XamlRoot.RasterizationScale;
+            var rects = new System.Collections.Generic.List<Windows.Graphics.RectInt32>();
+            double titleBarHeight = MainContent.TitleBarElement?.ActualHeight ?? 48.0;
+
+            foreach (var element in MainContent.GetTitleBarInteractiveElements())
+            {
+                if (element.Visibility != Visibility.Visible || element.ActualWidth <= 0 || element.ActualHeight <= 0)
+                    continue;
+
+                var transform = element.TransformToVisual(null);
+                var bounds = transform.TransformBounds(new Windows.Foundation.Rect(0, 0, element.ActualWidth, element.ActualHeight));
+
+                bool isSearchBox = ReferenceEquals(element, MainContent.SearchBoxElement);
+                double top = isSearchBox ? 0.0 : Math.Max(0.0, bounds.Y - 2.0);
+                double height = isSearchBox ? Math.Max(titleBarHeight, bounds.Bottom + 2.0) : (bounds.Height + 4.0);
+
+                int x = Math.Max(0, (int)Math.Floor((bounds.X - 2.0) * scale));
+                int y = Math.Max(0, (int)Math.Floor(top * scale));
+                int w = (int)Math.Ceiling((bounds.Width + 4.0) * scale);
+                int h = (int)Math.Ceiling(height * scale);
+
+                if (w > 0 && h > 0)
+                {
+                    rects.Add(new Windows.Graphics.RectInt32(x, y, w, h));
+                }
+            }
+
+            var nonClientInputSrc = Microsoft.UI.Input.InputNonClientPointerSource.GetForWindowId(AppWindow.Id);
+            nonClientInputSrc.SetRegionRects(Microsoft.UI.Input.NonClientRegionKind.Passthrough, rects.ToArray());
+        }
+        catch { }
     }
 
     public void DisposeTrayIcon()
