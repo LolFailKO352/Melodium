@@ -3,6 +3,26 @@
 All notable changes to **Melodium** are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
+## [2.1.3] – 2026-12-28
+
+### 🐛 Fix: Search Box Crash / Freeze When Clicking or Typing
+- **Fixed application crash/freeze when clicking into or typing in the `SearchBox`** (`AutoSuggestBox`):
+  - Added **15-second timeout on `HttpClient`** in `MelodiumService.cs` so YouTube Music Innertube API requests (`music/get_search_suggestions`) can no longer hang indefinitely when the server is unreachable or the network is slow.
+  - Added a **linked `CancellationTokenSource` with its own 15-second timeout** in `GetSearchSuggestionsAsync()` — all network awaits now use this token, which cancels on either UI-side cancellation or timeout (whichever comes first).
+  - Wrapped `MainThread.InvokeOnMainThreadAsync()` in `UpdateSearchSuggestionsAsync()` in `try-catch` so UI update exceptions no longer escape the search pipeline.
+  - Added `try-catch` with detailed logging around `GetSearchSuggestionsAsync()` call and per-item result processing in `MainViewModel.cs`.
+  - Replaced silent `catch { }` blocks in `SearchBox_TextChanged` and `SearchBox_GotFocus` with logging `catch (Exception ex)` so any remaining exceptions are visible in Debug output instead of being swallowed.
+- **Fixed `System.ArgumentException` ("The parameter is incorrect. value") in `WinRT.Runtime.dll`** that fired on `Debugger.Break()` at `App.g.i.cs:69` when typing in the search box:
+  - Added safe `ThumbnailImage` (`ImageSource?`) property to `SearchSuggestionModel` that validates `ThumbnailUrl` before creating a `BitmapImage`, returning `null` on invalid/empty URLs instead of throwing.
+  - Changed XAML `Image Source` binding in `MainView.xaml` from `ThumbnailUrl` to `ThumbnailImage`.
+- **Global exception hardening in `App.xaml.cs`**:
+  - `UnhandledException` handler now sets `e.Handled = true` so the app no longer terminates on unhandled XAML exceptions.
+  - Added `TaskScheduler.UnobservedTaskException` handler with `e.SetObserved()` to catch background Task exceptions (e.g. from `async void` event handlers).
+
+### 🛠️ Version & Installer Maintenance
+- Bumped application version to **2.1.3** (`2.1.3.0`) across `Melodium.csproj`, `app.manifest`, WiX MSI installer (`Package.wxs`), `build-installer.ps1`, and `UpdateService`.
+
+---
 ## [2.1.2] – 2026-12-27
 
 ### 🔍 Search Autocomplete & Mouse Text Selection Fix

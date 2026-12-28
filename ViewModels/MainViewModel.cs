@@ -291,7 +291,7 @@ public partial class MainViewModel : ObservableObject
     // --- Aktualizace aplikace ---
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(AppVersionDisplay))]
-    public partial string CurrentAppVersion { get; set; } = "2.1.2";
+    public partial string CurrentAppVersion { get; set; } = "2.1.3";
 
     public string AppVersionDisplay => $"Version {CurrentAppVersion} (Windows App SDK)";
 
@@ -2012,87 +2012,119 @@ public partial class MainViewModel : ObservableObject
 
     public async Task<int> UpdateSearchSuggestionsAsync(string? query, System.Threading.CancellationToken cancellationToken = default)
     {
-        string trimmed = query?.Trim() ?? string.Empty;
-        var merged = new List<SearchSuggestionModel>();
-        var seenQueries = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        if (string.IsNullOrEmpty(trimmed))
+        try
         {
-            foreach (var recent in _recentSearchQueries.Take(6))
+            string trimmed = query?.Trim() ?? string.Empty;
+            var merged = new List<SearchSuggestionModel>();
+            var seenQueries = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            if (string.IsNullOrEmpty(trimmed))
             {
-                if (seenQueries.Add(recent))
+                foreach (var recent in _recentSearchQueries.Take(6))
                 {
-                    merged.Add(new SearchSuggestionModel
+                    if (seenQueries.Add(recent))
                     {
-                        Kind = SearchSuggestionKind.History,
-                        QueryText = recent,
-                        Title = recent
-                    });
+                        merged.Add(new SearchSuggestionModel
+                        {
+                            Kind = SearchSuggestionKind.History,
+                            QueryText = recent,
+                            Title = recent
+                        });
+                    }
                 }
             }
-        }
-        else
-        {
-            // Okamžitě předřadit až 2 odpovídající položky z nedávného vyhledávání
-            foreach (var recent in _recentSearchQueries
-                .Where(r => r.Contains(trimmed, StringComparison.OrdinalIgnoreCase))
-                .Take(2))
+            else
             {
-                if (seenQueries.Add(recent))
+                // Okamžitě předřadit až 2 odpovídající položky z nedávného vyhledávání
+                foreach (var recent in _recentSearchQueries
+                    .Where(r => r.Contains(trimmed, StringComparison.OrdinalIgnoreCase))
+                    .Take(2))
                 {
-                    merged.Add(new SearchSuggestionModel
+                    if (seenQueries.Add(recent))
                     {
-                        Kind = SearchSuggestionKind.History,
-                        QueryText = recent,
-                        Title = recent
-                    });
+                        merged.Add(new SearchSuggestionModel
+                        {
+                            Kind = SearchSuggestionKind.History,
+                            QueryText = recent,
+                            Title = recent
+                        });
+                    }
                 }
             }
-        }
 
-        // Dotázat YouTube Music / Google našeptávač (u prázdného pole jen pokud jsme přihlášeni pro historii z účtu)
-        if (!string.IsNullOrEmpty(trimmed) || IsLoggedIn)
-        {
-            var remote = await _ytService.GetSearchSuggestionsAsync(trimmed, cancellationToken);
+            // Dotázat YouTube Music / Google našeptávač (u prázdného pole jen pokud jsme přihlášeni pro historii z účtu)
+            if (!string.IsNullOrEmpty(trimmed) || IsLoggedIn)
+            {
+                List<SearchSuggestionModel> remote;
+                try
+                {
+                    remote = await _ytService.GetSearchSuggestionsAsync(trimmed, cancellationToken);
+                }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Debug.WriteLine($"[UpdateSearchSuggestions] GetSearchSuggestionsAsync error: {ex.GetType().Name}: {ex.Message}");
+                    remote = new List<SearchSuggestionModel>();
+                }
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    return SearchSuggestions.Count;
+                }
+
+                foreach (var item in remote)
+                {
+                    if (item == null) continue;
+                    try
+                    {
+                        if (item.Kind == SearchSuggestionKind.Query || item.Kind == SearchSuggestionKind.History)
+                        {
+                            if (seenQueries.Add(item.QueryText ?? string.Empty))
+                            {
+                                merged.Add(item);
+                            }
+                        }
+                        else
+                        {
+                            merged.Add(item);
+                        }
+
+                        if (merged.Count >= 10) break;
+                    }
+                    catch (Exception ex)
+                    {
+                        System.Diagnostics.Debug.WriteLine($"[UpdateSearchSuggestions] Item processing error: {ex.GetType().Name}: {ex.Message}");
+                    }
+                }
+            }
+
             if (cancellationToken.IsCancellationRequested)
             {
                 return SearchSuggestions.Count;
             }
 
-            foreach (var item in remote)
+            try
             {
-                if (item.Kind == SearchSuggestionKind.Query || item.Kind == SearchSuggestionKind.History)
+                await MainThread.InvokeOnMainThreadAsync(() =>
                 {
-                    if (seenQueries.Add(item.QueryText))
+                    if (cancellationToken.IsCancellationRequested) return;
+                    SearchSuggestions.Clear();
+                    foreach (var item in merged)
                     {
-                        merged.Add(item);
+                        SearchSuggestions.Add(item);
                     }
-                }
-                else
-                {
-                    merged.Add(item);
-                }
-
-                if (merged.Count >= 10) break;
+                });
             }
-        }
-
-        if (cancellationToken.IsCancellationRequested)
-        {
-            return SearchSuggestions.Count;
-        }
-
-        await MainThread.InvokeOnMainThreadAsync(() =>
-        {
-            if (cancellationToken.IsCancellationRequested) return;
-            SearchSuggestions.Clear();
-            foreach (var item in merged)
+            catch (Exception ex)
             {
-                SearchSuggestions.Add(item);
+                System.Diagnostics.Debug.WriteLine($"[UpdateSearchSuggestions] MainThread invoke error: {ex.GetType().Name}: {ex.Message}");
             }
-        });
 
-        return merged.Count;
+            return merged.Count;
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[UpdateSearchSuggestions] UNHANDLED: {ex.GetType().Name}: {ex.Message}\n{ex.StackTrace}");
+            return 0;
+        }
     }
 
     [RelayCommand]

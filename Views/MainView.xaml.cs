@@ -581,7 +581,10 @@ public sealed partial class MainView : UserControl
             }
         }
         catch (OperationCanceledException) { }
-        catch { }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[SearchBox_GotFocus] Exception: {ex.GetType().Name}: {ex.Message}");
+        }
     }
 
     private async void SearchBox_TextChanged(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args)
@@ -607,7 +610,10 @@ public sealed partial class MainView : UserControl
             }
         }
         catch (OperationCanceledException) { }
-        catch { }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[SearchBox_TextChanged] Exception: {ex.GetType().Name}: {ex.Message}");
+        }
     }
 
     private void ExecuteSearch(string? query)

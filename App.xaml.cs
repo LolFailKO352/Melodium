@@ -1,5 +1,7 @@
 using System;
 using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Xaml;
 using Melodium.Services;
@@ -34,6 +36,14 @@ public partial class App : Application
         this.UnhandledException += (s, e) =>
         {
             CrashLoggerService.LogCrash(e.Exception, "WinUI.UnhandledException");
+            e.Handled = true;
+        };
+
+        // Zachytit neošetřené výjimky z Tasků (např. z async void událostí)
+        TaskScheduler.UnobservedTaskException += (s, e) =>
+        {
+            CrashLoggerService.LogCrash(e.Exception, "TaskScheduler.UnobservedTaskException");
+            e.SetObserved();
         };
     }
 

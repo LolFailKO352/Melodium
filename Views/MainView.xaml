@@ -559,7 +559,7 @@
                                 <FontIcon Glyph="{x:Bind IconGlyph}" FontSize="14" Foreground="{ThemeResource TextFillColorSecondaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
                             </Grid>
                             <Border Grid.Column="0" Width="34" Height="34" CornerRadius="6" Visibility="{x:Bind HasThumbnail, Converter={StaticResource BoolToVis}}">
-                                <Image Source="{x:Bind ThumbnailUrl}" Width="34" Height="34" Stretch="UniformToFill" />
+                                <Image Source="{x:Bind ThumbnailImage}" Width="34" Height="34" Stretch="UniformToFill" />
                             </Border>
                             <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="1">
                                 <TextBlock Text="{x:Bind Title}" FontSize="13" TextTrimming="CharacterEllipsis" MaxLines="1" />

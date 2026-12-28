@@ -1219,6 +1219,7 @@ namespace Melodium.Services
                 };
                 _httpClient = new System.Net.Http.HttpClient(handler);
                 _httpClient.DefaultRequestHeaders.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36");
+                _httpClient.Timeout = TimeSpan.FromSeconds(15);
             }
         }
 
@@ -1229,6 +1230,11 @@ namespace Melodium.Services
             var seenEntityIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             string trimmed = query?.Trim() ?? string.Empty;
 
+            // Vytvořit linked CTS s vlastním timeoutem (15 s), aby síťový dotaz nikdy nevisel donekonečna
+            using var timeoutCts = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(15));
+            using var linkedCts = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
+            var linkedToken = linkedCts.Token;
+
             // 1. Primárně YouTube Music Innertube našeptávač (textové návrhy, historie i přímé skladby/interpreti/alba)
             try
             {
@@ -1238,10 +1244,10 @@ namespace Melodium.Services
                     input = trimmed
                 };
 
-                var root = await PostInnertubeAsync("music/get_search_suggestions", body, anonymous: !HasAuthCookies, allowAuthRetry: false, cancellationToken: cancellationToken);
-                if (root == null && HasAuthCookies && !cancellationToken.IsCancellationRequested)
+                var root = await PostInnertubeAsync("music/get_search_suggestions", body, anonymous: !HasAuthCookies, allowAuthRetry: false, cancellationToken: linkedToken);
+                if (root == null && HasAuthCookies && !linkedToken.IsCancellationRequested)
                 {
-                    root = await PostInnertubeAsync("music/get_search_suggestions", body, anonymous: true, allowAuthRetry: false, cancellationToken: cancellationToken);
+                    root = await PostInnertubeAsync("music/get_search_suggestions", body, anonymous: true, allowAuthRetry: false, cancellationToken: linkedToken);
                 }
 
                 var sections = root?["contents"]?.AsArray();
@@ -1254,7 +1260,7 @@ namespace Melodium.Services
 
                         foreach (var item in items)
                         {
-                            if (cancellationToken.IsCancellationRequested) return results;
+                            if (linkedToken.IsCancellationRequested) return results;
 
                             // Textový návrh vyhledávání
                             var suggestionRenderer = item?["searchSuggestionRenderer"];
@@ -1333,17 +1339,17 @@ namespace Melodium.Services
 
             // 2. Fallback na Google/YouTube veřejný našeptávač, pokud Innertube vrátil málo textových návrhů
             int textCount = results.Count(r => r.Kind == SearchSuggestionKind.Query || r.Kind == SearchSuggestionKind.History);
-            if (!string.IsNullOrEmpty(trimmed) && textCount < 4 && !cancellationToken.IsCancellationRequested)
+            if (!string.IsNullOrEmpty(trimmed) && textCount < 4 && !linkedToken.IsCancellationRequested)
             {
                 try
                 {
                     await EnsureInitializedAsync();
                     string suggestUrl = $"https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&hl=cs&q={Uri.EscapeDataString(trimmed)}";
                     using var req = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Get, suggestUrl);
-                    using var resp = await _httpClient.SendAsync(req, cancellationToken);
+                    using var resp = await _httpClient.SendAsync(req, linkedToken);
                     if (resp.IsSuccessStatusCode)
                     {
-                        string payload = await resp.Content.ReadAsStringAsync(cancellationToken);
+                        string payload = await resp.Content.ReadAsStringAsync(linkedToken);
                         using var doc = System.Text.Json.JsonDocument.Parse(payload);
                         if (doc.RootElement.ValueKind == System.Text.Json.JsonValueKind.Array && doc.RootElement.GetArrayLength() >= 2)
                         {

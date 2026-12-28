@@ -1,3 +1,7 @@
+using System;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
+
 namespace Melodium.Models;
 
 public enum SearchSuggestionKind
@@ -17,6 +21,27 @@ public class SearchSuggestionModel
     public string Title { get; set; } = string.Empty;
     public string Subtitle { get; set; } = string.Empty;
     public string? ThumbnailUrl { get; set; }
+
+    /// <summary>
+    /// Bezpečně vrací ImageSource z ThumbnailUrl, nebo null pokud je URL neplatná.
+    /// Zabraňuje ArgumentException v XAML bindingu při nevalidním URI.
+    /// </summary>
+    public ImageSource? ThumbnailImage
+    {
+        get
+        {
+            if (string.IsNullOrWhiteSpace(ThumbnailUrl)) return null;
+            try
+            {
+                var uri = new Uri(ThumbnailUrl, UriKind.Absolute);
+                return new BitmapImage(uri);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+    }
 
     public SongModel? Song { get; set; }
     public ArtistModel? Artist { get; set; }
