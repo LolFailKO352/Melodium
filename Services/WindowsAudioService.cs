@@ -229,21 +229,35 @@ public class WindowsAudioService : IAudioService, IDisposable
             InMemoryRandomAccessStream? newStream = null;
             RandomAccessStreamReference? streamRef = null;
 
-            if (!string.IsNullOrWhiteSpace(thumbnailUrl))
+            if (SecurityValidators.TryNormalizeSafeHttpImageUrl(thumbnailUrl, out var safeUri) && safeUri != null)
             {
-                string url = thumbnailUrl.Trim();
-                if (url.StartsWith("//", StringComparison.Ordinal)) url = "https:" + url;
-
+                const int maxThumbBytes = 10 * 1024 * 1024;
                 try
                 {
-                    using var req = new HttpRequestMessage(HttpMethod.Get, url);
+                    using var req = new HttpRequestMessage(HttpMethod.Get, safeUri);
                     req.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
-                    using var resp = await SharedAudioHttpClient.SendAsync(req, ct);
-                    if (resp.IsSuccessStatusCode)
+                    using var resp = await SharedAudioHttpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+                    if (resp.IsSuccessStatusCode &&
+                        (!resp.Content.Headers.ContentLength.HasValue || resp.Content.Headers.ContentLength.Value <= maxThumbBytes))
                     {
-                        var bytes = await resp.Content.ReadAsByteArrayAsync(ct);
-                        if (bytes.Length > 0 && !ct.IsCancellationRequested)
+                        await using var respStream = await resp.Content.ReadAsStreamAsync(ct);
+                        using var ms = new MemoryStream();
+                        var buf = new byte[16384];
+                        int read;
+                        bool overflow = false;
+                        while ((read = await respStream.ReadAsync(buf.AsMemory(0, buf.Length), ct)) > 0)
                         {
+                            if (ms.Length + read > maxThumbBytes)
+                            {
+                                overflow = true;
+                                break;
+                            }
+                            ms.Write(buf, 0, read);
+                        }
+
+                        if (!overflow && ms.Length > 0 && !ct.IsCancellationRequested)
+                        {
+                            var bytes = ms.ToArray();
                             newStream = new InMemoryRandomAccessStream();
                             using (var writer = new DataWriter(newStream.GetOutputStreamAt(0)))
                             {
@@ -266,10 +280,7 @@ public class WindowsAudioService : IAudioService, IDisposable
                 {
                     newStream?.Dispose();
                     newStream = null;
-                    if (Uri.TryCreate(url, UriKind.Absolute, out var uri))
-                    {
-                        streamRef = RandomAccessStreamReference.CreateFromUri(uri);
-                    }
+                    streamRef = RandomAccessStreamReference.CreateFromUri(safeUri);
                 }
             }
 
@@ -423,6 +434,7 @@ public class WindowsAudioService : IAudioService, IDisposable
     {
         var msg = $"[{DateTime.Now:HH:mm:ss.fff}] [WindowsAudioService] {message}\n";
         System.Diagnostics.Debug.WriteLine(msg);
+#if DEBUG
         _ = Task.Run(() =>
         {
             try
@@ -432,17 +444,18 @@ public class WindowsAudioService : IAudioService, IDisposable
             }
             catch { }
         });
+#endif
     }
 
     public bool TryGetCachedAudio(string videoId, out string filePath)
     {
         filePath = string.Empty;
-        if (string.IsNullOrWhiteSpace(videoId)) return false;
+        if (!SecurityValidators.IsValidVideoId(videoId)) return false;
 
         try
         {
             var aac = Path.Combine(AudioCacheDir, $"{videoId}.aac");
-            if (File.Exists(aac))
+            if (SecurityValidators.IsPathInsideDirectory(aac, AudioCacheDir) && File.Exists(aac))
             {
                 var fi = new FileInfo(aac);
                 if (fi.Length > 20_000)
@@ -453,7 +466,7 @@ public class WindowsAudioService : IAudioService, IDisposable
             }
 
             var webm = Path.Combine(AudioCacheDir, $"{videoId}.webm");
-            if (File.Exists(webm))
+            if (SecurityValidators.IsPathInsideDirectory(webm, AudioCacheDir) && File.Exists(webm))
             {
                 var fi = new FileInfo(webm);
                 if (fi.Length > 20_000)
@@ -567,7 +580,7 @@ public class WindowsAudioService : IAudioService, IDisposable
 
     public async Task PrefetchSongAsync(string videoId, string streamUrl, CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(videoId) || string.IsNullOrWhiteSpace(streamUrl))
+        if (!SecurityValidators.IsValidVideoId(videoId) || !SecurityValidators.IsSafeExternalStreamUrl(streamUrl))
             return;
 
         if (TryGetCachedAudio(videoId, out _))
@@ -591,12 +604,13 @@ public class WindowsAudioService : IAudioService, IDisposable
 
     private Task<string?> GetOrStartDownloadAsync(string? videoId, string streamUrl, CancellationToken ct, Action<string>? statusCallback)
     {
-        if (string.IsNullOrWhiteSpace(videoId))
+        string? safeVideoId = SecurityValidators.IsValidVideoId(videoId) ? videoId : null;
+        if (string.IsNullOrWhiteSpace(safeVideoId))
         {
-            return DownloadAndProcessAsync(videoId, streamUrl, ct, statusCallback);
+            return DownloadAndProcessAsync(null, streamUrl, ct, statusCallback);
         }
 
-        var task = _inFlightDownloads.GetOrAdd(videoId, key =>
+        var task = _inFlightDownloads.GetOrAdd(safeVideoId, key =>
             Task.Run(async () =>
             {
                 try
@@ -620,6 +634,13 @@ public class WindowsAudioService : IAudioService, IDisposable
 
         try
         {
+            if (!SecurityValidators.IsSafeExternalStreamUrl(url))
+            {
+                Log("Download rejected: unsafe stream URL");
+                return null;
+            }
+
+            const long maxAudioDownloadBytes = 250L * 1024 * 1024; // 250 MB bezpečnostní strop
             string ext = ".m4a";
             if (url.Contains("webm", StringComparison.OrdinalIgnoreCase) ||
                 url.Contains("mime=audio%2Fwebm", StringComparison.OrdinalIgnoreCase))
@@ -678,8 +699,12 @@ public class WindowsAudioService : IAudioService, IDisposable
 
                     while ((bytesRead = await stream.ReadAsync(buffer, 0, buffer.Length, ct)) > 0)
                     {
-                        await fs.WriteAsync(buffer, 0, bytesRead, ct);
                         totalRead += bytesRead;
+                        if (totalRead > maxAudioDownloadBytes)
+                        {
+                            throw new InvalidDataException("Audio stream překročil maximální povolenou velikost.");
+                        }
+                        await fs.WriteAsync(buffer, 0, bytesRead, ct);
                         chunkRead += bytesRead;
 
                         if (statusCallback != null && totalRead % (512 * 1024) < 131072)
@@ -731,29 +756,32 @@ public class WindowsAudioService : IAudioService, IDisposable
                 }
             }
 
-            // Pokud známe videoId, uložíme finální soubor do trvalé mezipaměti
-            if (!string.IsNullOrEmpty(videoId))
+            // Pokud známe validní videoId, uložíme finální soubor do trvalé mezipaměti (s ochranou proti path traversal)
+            if (SecurityValidators.IsValidVideoId(videoId))
             {
                 string targetExt = processedPath.EndsWith(".aac", StringComparison.OrdinalIgnoreCase) ? ".aac" : ext;
                 string finalCachedPath = Path.Combine(AudioCacheDir, $"{videoId}{targetExt}");
 
-                try
+                if (SecurityValidators.IsPathInsideDirectory(finalCachedPath, AudioCacheDir))
                 {
-                    if (File.Exists(finalCachedPath))
+                    try
                     {
-                        File.Delete(finalCachedPath);
+                        if (File.Exists(finalCachedPath))
+                        {
+                            File.Delete(finalCachedPath);
+                        }
+                        File.Move(processedPath, finalCachedPath);
+                        processedPath = finalCachedPath;
+                        _currentTempFile = null;
                     }
-                    File.Move(processedPath, finalCachedPath);
-                    processedPath = finalCachedPath;
-                    _currentTempFile = null;
-                }
-                catch (Exception moveEx)
-                {
-                    Log($"Chyba při přesunu do cache ({moveEx.Message}), použije se processedPath.");
-                }
+                    catch (Exception moveEx)
+                    {
+                        Log($"Chyba při přesunu do cache ({moveEx.Message}), použije se processedPath.");
+                    }
 
-                // Spustit promazání staré mezipaměti na pozadí
-                _ = Task.Run(PruneCacheIfNeeded);
+                    // Spustit promazání staré mezipaměti na pozadí
+                    _ = Task.Run(PruneCacheIfNeeded);
+                }
             }
 
             return processedPath;

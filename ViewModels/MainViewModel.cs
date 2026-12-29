@@ -291,7 +291,7 @@ public partial class MainViewModel : ObservableObject
     // --- Aktualizace aplikace ---
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(AppVersionDisplay))]
-    public partial string CurrentAppVersion { get; set; } = "2.1.3";
+    public partial string CurrentAppVersion { get; set; } = "2.1.4";
 
     public string AppVersionDisplay => $"Version {CurrentAppVersion} (Windows App SDK)";
 
@@ -652,9 +652,10 @@ public partial class MainViewModel : ObservableObject
         {
             string downloadedFile = await _updateService.DownloadUpdateAsync(
                 _lastUpdateResult.DownloadUrl,
-                _lastUpdateResult.DownloadFileName ?? "Melodium-Setup.msi",
+                _lastUpdateResult.DownloadFileName ?? "Melodium-Setup-x64.msi",
                 progress,
-                _updateDownloadCts.Token);
+                _updateDownloadCts.Token,
+                _lastUpdateResult.DownloadSha256);
 
             UpdateStatusMessage = "Aktualizace stažena. Spouštím instalaci a restartuji aplikaci...";
             UpdateDownloadProgressText = "100 % – Instaluji...";
@@ -680,9 +681,10 @@ public partial class MainViewModel : ObservableObject
     {
         try
         {
-            string url = !string.IsNullOrWhiteSpace(UpdateReleaseUrl)
+            const string fallbackUrl = "https://github.com/LolFailKO352/Melodium/releases";
+            string url = SecurityValidators.IsTrustedGitHubUrl(UpdateReleaseUrl, allowAssetDomains: false)
                 ? UpdateReleaseUrl
-                : "https://github.com/LolFailKO352/Melodium/releases";
+                : fallbackUrl;
 
             Process.Start(new ProcessStartInfo
             {
@@ -1244,6 +1246,7 @@ public partial class MainViewModel : ObservableObject
         // YouTube Lounge Receiver (ovládání Melodia z telefonu)
         _loungeReceiver.StatusChanged += SyncLoungeStateToUi;
         _loungeReceiver.CommandReceived += cmd => _ = HandleLoungeRemoteCommandAsync(cmd);
+        _loungeReceiver.ConfirmDialPairingAsync = ConfirmDialPairingOnUiAsync;
         IsLoungeReceiverEnabled = Preferences.Default.Get("IsLoungeReceiverEnabled", false);
 
         // Periodická kontrola oboustranného Continuity (pouze když Melodium zrovna nehraje, každých 90 s)
@@ -3237,6 +3240,7 @@ public partial class MainViewModel : ObservableObject
     {
         var msg = $"[{DateTime.Now:HH:mm:ss.fff}] [ViewModel] {message}\n";
         System.Diagnostics.Debug.WriteLine(msg);
+#if DEBUG
         _ = Task.Run(() =>
         {
             try
@@ -3246,6 +3250,7 @@ public partial class MainViewModel : ObservableObject
             }
             catch { }
         });
+#endif
     }
 
     public void SeekTo(TimeSpan position)
@@ -3565,6 +3570,44 @@ public partial class MainViewModel : ObservableObject
         });
     }
 
+    private async Task<bool> ConfirmDialPairingOnUiAsync(string remoteIp, string appDisplayName)
+    {
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        MainThread.BeginInvokeOnMainThread(async () =>
+        {
+            try
+            {
+                var mainWin = App.MainWindow;
+                var xamlRoot = mainWin?.Content?.XamlRoot;
+                if (mainWin == null || xamlRoot == null || !mainWin.AppWindow.IsVisible)
+                {
+                    StatusMessage = $"Blokován pokus o připojení z {remoteIp} (okno Melodia není zobrazeno).";
+                    tcs.TrySetResult(false);
+                    return;
+                }
+
+                var dialog = new Microsoft.UI.Xaml.Controls.ContentDialog
+                {
+                    Title = "Žádost o připojení z telefonu",
+                    Content = $"Zařízení v místní síti ({remoteIp}) se chce připojit k Melodiu přes {appDisplayName} a ovládat přehrávání.\n\nChcete toto zařízení povolit?",
+                    PrimaryButtonText = "Povolit",
+                    CloseButtonText = "Odmítnout",
+                    DefaultButton = Microsoft.UI.Xaml.Controls.ContentDialogButton.Close,
+                    XamlRoot = xamlRoot
+                };
+
+                var result = await dialog.ShowAsync();
+                tcs.TrySetResult(result == Microsoft.UI.Xaml.Controls.ContentDialogResult.Primary);
+            }
+            catch
+            {
+                tcs.TrySetResult(false);
+            }
+        });
+
+        return await tcs.Task;
+    }
+
     private async Task HandleLoungeRemoteCommandAsync(LoungeRemoteCommand cmd)
     {
         try
@@ -3574,13 +3617,15 @@ public partial class MainViewModel : ObservableObject
                 case LoungeCommandType.SetPlaylist:
                 case LoungeCommandType.UpdatePlaylist:
                     {
-                        var ids = cmd.VideoIds.Count > 0
-                            ? cmd.VideoIds
-                            : (!string.IsNullOrWhiteSpace(cmd.VideoId) ? new List<string> { cmd.VideoId } : new List<string>());
+                        var ids = cmd.VideoIds.Where(SecurityValidators.IsValidVideoId).ToList();
+                        if (ids.Count == 0 && SecurityValidators.IsValidVideoId(cmd.VideoId))
+                        {
+                            ids.Add(cmd.VideoId!);
+                        }
                         if (ids.Count == 0) return;
 
-                        string targetId = !string.IsNullOrWhiteSpace(cmd.VideoId)
-                            ? cmd.VideoId
+                        string targetId = SecurityValidators.IsValidVideoId(cmd.VideoId)
+                            ? cmd.VideoId!
                             : ids[Math.Clamp(cmd.CurrentIndex, 0, ids.Count - 1)];
 
                         _loungeEnrichCts?.Cancel();
@@ -3747,15 +3792,15 @@ public partial class MainViewModel : ObservableObject
                     break;
 
                 case LoungeCommandType.AddVideo:
-                    if (!string.IsNullOrWhiteSpace(cmd.VideoId))
+                    if (SecurityValidators.IsValidVideoId(cmd.VideoId))
                     {
-                        var added = await _ytService.GetSongMetadataAsync(cmd.VideoId);
+                        var added = await _ytService.GetSongMetadataAsync(cmd.VideoId!);
                         MainThread.BeginInvokeOnMainThread(() => AddToQueue(added));
                     }
                     break;
 
                 case LoungeCommandType.RemoveVideo:
-                    if (!string.IsNullOrWhiteSpace(cmd.VideoId))
+                    if (SecurityValidators.IsValidVideoId(cmd.VideoId))
                     {
                         MainThread.BeginInvokeOnMainThread(() =>
                         {

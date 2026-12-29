@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -48,6 +49,10 @@ public sealed class YouTubeLoungeReceiverService : IDisposable
     private string _dialUuid = string.Empty;
     private string _dialPid = string.Empty;
     private bool _disposed;
+    private readonly SemaphoreSlim _dialConnLimit = new(16, 16);
+    private readonly SemaphoreSlim _pairingConfirmLock = new(1, 1);
+    private readonly ConcurrentDictionary<string, DateTime> _approvedDialIpsUtc = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, DateTime> _rejectedDialIpsUtc = new(StringComparer.Ordinal);
 
     // Poslední známý stav přehrávače pro odpověď na getNowPlaying / getVolume / synchronizaci
     private SongModel? _lastSong;
@@ -62,7 +67,12 @@ public sealed class YouTubeLoungeReceiverService : IDisposable
     private LoungePairingTarget _selectedPairingTarget = LoungePairingTarget.YouTubeMusic;
 
     public bool IsRunning { get; private set; }
-    public string ScreenName { get; set; } = $"Melodium {Environment.MachineName}";
+    public string ScreenName { get; set; } = "Melodium";
+
+    /// <summary>
+    /// Bezpečnostní potvrzení uživatelem před povolením automatického DIAL párování ze sítě (remoteIp, appDisplayName).
+    /// </summary>
+    public Func<string, string, Task<bool>>? ConfirmDialPairingAsync { get; set; }
 
     public LoungePairingTarget SelectedPairingTarget
     {
@@ -347,10 +357,29 @@ public sealed class YouTubeLoungeReceiverService : IDisposable
             try
             {
                 var client = await _dialHttpListener.AcceptTcpClientAsync(ct);
-                _ = HandleDialHttpClientAsync(client, ct);
+                if (!_dialConnLimit.Wait(0))
+                {
+                    try { client.Dispose(); } catch { }
+                    continue;
+                }
+                _ = HandleDialHttpClientWithReleaseAsync(client, ct);
             }
             catch (OperationCanceledException) { break; }
-            catch { await Task.Delay(200, ct); }
+            catch (ObjectDisposedException) { break; }
+            catch { try { await Task.Delay(200, ct); } catch { break; } }
+        }
+    }
+
+    private async Task HandleDialHttpClientWithReleaseAsync(TcpClient client, CancellationToken ct)
+    {
+        try
+        {
+            await HandleDialHttpClientAsync(client, ct);
+        }
+        catch { }
+        finally
+        {
+            _dialConnLimit.Release();
         }
     }
 
@@ -360,20 +389,33 @@ public sealed class YouTubeLoungeReceiverService : IDisposable
         {
             try
             {
+                var remoteAddr = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
+                if (remoteAddr != null && remoteAddr.IsIPv4MappedToIPv6) remoteAddr = remoteAddr.MapToIPv4();
+                if (remoteAddr == null || (!SecurityValidators.IsPrivateLanIpv4(remoteAddr) && !IPAddress.IsLoopback(remoteAddr)))
+                {
+                    return;
+                }
+
                 using var stream = client.GetStream();
                 using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 readCts.CancelAfter(TimeSpan.FromSeconds(5));
 
-                var (method, path, bodyText) = await ReadHttpRequestAsync(stream, readCts.Token);
+                var (method, path, bodyText, hasOriginHeader) = await ReadHttpRequestAsync(stream, readCts.Token);
                 if (string.IsNullOrEmpty(method) || string.IsNullOrEmpty(path)) return;
 
-                string remoteIp = (client.Client.RemoteEndPoint as IPEndPoint)?.Address.ToString() ?? "";
+                string remoteIp = remoteAddr.ToString();
                 string lanIp = LocalCastMediaServer.GetBestLanIpv4(remoteIp);
                 string baseUrl = $"http://{lanIp}:{_dialHttpPort}";
                 string appsUrl = $"{baseUrl}/apps/";
 
                 if (path.Equals("/ssdp/device-desc.xml", StringComparison.OrdinalIgnoreCase))
                 {
+                    if (method != "GET")
+                    {
+                        await stream.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"), ct);
+                        return;
+                    }
+
                     string escapedName = System.Security.SecurityElement.Escape(ScreenName) ?? "Melodium";
                     string xml =
                         "<?xml version=\"1.0\"?>\r\n" +
@@ -402,7 +444,6 @@ public sealed class YouTubeLoungeReceiverService : IDisposable
                         "HTTP/1.1 200 OK\r\n" +
                         "Content-Type: application/xml; charset=utf-8\r\n" +
                         $"Application-URL: {appsUrl}\r\n" +
-                        "Access-Control-Allow-Origin: *\r\n" +
                         $"Content-Length: {body.Length}\r\n" +
                         "Connection: close\r\n\r\n";
                     await stream.WriteAsync(Encoding.ASCII.GetBytes(header), ct);
@@ -410,31 +451,32 @@ public sealed class YouTubeLoungeReceiverService : IDisposable
                 }
                 else if (path.StartsWith("/apps/YouTube", StringComparison.OrdinalIgnoreCase))
                 {
-                    if (method == "OPTIONS")
+                    // Zablokovat cross-origin požadavky z webových prohlížečů (nativní mobilní aplikace DIAL neposílají Origin/OPTIONS)
+                    if (method == "OPTIONS" || hasOriginHeader)
                     {
-                        string resp =
-                            "HTTP/1.1 204 No Content\r\n" +
-                            "Access-Control-Allow-Origin: *\r\n" +
-                            "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n" +
-                            "Access-Control-Allow-Headers: Content-Type\r\n" +
-                            "Connection: close\r\n\r\n";
-                        await stream.WriteAsync(Encoding.ASCII.GetBytes(resp), ct);
+                        await stream.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"), ct);
+                        return;
                     }
-                    else if (method == "POST")
+
+                    if (method == "POST")
                     {
-                        // Parsuj pairingCode & theme z POST těla (např. "pairingCode=...&theme=m" z YouTube Music
-                        // nebo "pairingCode=...&theme=cl" z YouTube) a zaregistruj kód u příslušné Lounge relace
                         var launchParams = ParseQueryString(bodyText);
                         launchParams.TryGetValue("pairingCode", out string? dialPairingCode);
                         launchParams.TryGetValue("theme", out string? dialTheme);
 
-                        Log($"[DIAL] POST {path}: theme={dialTheme ?? "(none)"}, hasPairingCode={!string.IsNullOrWhiteSpace(dialPairingCode)}");
-
-                        if (!string.IsNullOrWhiteSpace(dialPairingCode))
+                        if (!string.IsNullOrWhiteSpace(dialPairingCode) && dialPairingCode.Length <= 128)
                         {
                             var targetSession = string.Equals(dialTheme, "m", StringComparison.OrdinalIgnoreCase)
                                 ? _ytMusicSession
                                 : _ytSession;
+
+                            bool approved = await AuthorizeDialPairingAsync(remoteIp, targetSession.DisplayName, ct);
+                            if (!approved)
+                            {
+                                await stream.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"), ct);
+                                return;
+                            }
+
                             _activeSession = targetSession;
                             _ = targetSession.RegisterPairingCodeAsync(dialPairingCode, ct);
                         }
@@ -442,16 +484,12 @@ public sealed class YouTubeLoungeReceiverService : IDisposable
                         string resp =
                             "HTTP/1.1 200 OK\r\n" +
                             $"Location: {appsUrl}YouTube/{_dialPid}\r\n" +
-                            "Access-Control-Allow-Origin: *\r\n" +
-                            "Access-Control-Expose-Headers: Location\r\n" +
                             "Content-Length: 0\r\n" +
                             "Connection: close\r\n\r\n";
                         await stream.WriteAsync(Encoding.ASCII.GetBytes(resp), ct);
                     }
-                    else
+                    else if (method == "GET")
                     {
-                        // Bez hardcoded screenId v additionalData telefon pošle POST s theme=m / theme=cl + pairingCode,
-                        // čímž přesně rozlišíme YouTube Music vs YouTube (stejně jako yt-cast-receiver).
                         string xml =
                             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n" +
                             "<service xmlns=\"urn:dial-multiscreen-org:schemas:dial\" dialVer=\"1.7\">\r\n" +
@@ -464,11 +502,14 @@ public sealed class YouTubeLoungeReceiverService : IDisposable
                         string header =
                             "HTTP/1.1 200 OK\r\n" +
                             "Content-Type: application/xml; charset=utf-8\r\n" +
-                            "Access-Control-Allow-Origin: *\r\n" +
                             $"Content-Length: {body.Length}\r\n" +
                             "Connection: close\r\n\r\n";
                         await stream.WriteAsync(Encoding.ASCII.GetBytes(header), ct);
                         await stream.WriteAsync(body, ct);
+                    }
+                    else
+                    {
+                        await stream.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"), ct);
                     }
                 }
                 else
@@ -481,7 +522,71 @@ public sealed class YouTubeLoungeReceiverService : IDisposable
         }
     }
 
-    private static async Task<(string Method, string Path, string Body)> ReadHttpRequestAsync(NetworkStream stream, CancellationToken ct)
+    private async Task<bool> AuthorizeDialPairingAsync(string remoteIp, string appDisplayName, CancellationToken ct)
+    {
+        var now = DateTime.UtcNow;
+
+        // Již schválená IP v rámci aktivní relace (platnost 4 hodiny)
+        if (_approvedDialIpsUtc.TryGetValue(remoteIp, out var approvedUntil) && approvedUntil > now)
+        {
+            return true;
+        }
+
+        // Ochrana proti spamování potvrzovacího dialogu z odmítnuté IP
+        if (_rejectedDialIpsUtc.TryGetValue(remoteIp, out var rejectedUntil) && rejectedUntil > now)
+        {
+            return false;
+        }
+
+        var handler = ConfirmDialPairingAsync;
+        if (handler == null)
+        {
+            return false;
+        }
+
+        await _pairingConfirmLock.WaitAsync(ct);
+        try
+        {
+            now = DateTime.UtcNow;
+            if (_approvedDialIpsUtc.TryGetValue(remoteIp, out approvedUntil) && approvedUntil > now)
+                return true;
+            if (_rejectedDialIpsUtc.TryGetValue(remoteIp, out rejectedUntil) && rejectedUntil > now)
+                return false;
+
+            bool allowed = false;
+            try
+            {
+                var confirmTask = handler(remoteIp, appDisplayName);
+                var finished = await Task.WhenAny(confirmTask, Task.Delay(TimeSpan.FromSeconds(30), ct));
+                if (finished == confirmTask)
+                {
+                    allowed = await confirmTask;
+                }
+            }
+            catch
+            {
+                allowed = false;
+            }
+
+            if (allowed)
+            {
+                _approvedDialIpsUtc[remoteIp] = DateTime.UtcNow.AddHours(4);
+                _rejectedDialIpsUtc.TryRemove(remoteIp, out _);
+            }
+            else
+            {
+                _rejectedDialIpsUtc[remoteIp] = DateTime.UtcNow.AddSeconds(30);
+            }
+
+            return allowed;
+        }
+        finally
+        {
+            _pairingConfirmLock.Release();
+        }
+    }
+
+    private static async Task<(string Method, string Path, string Body, bool HasOriginHeader)> ReadHttpRequestAsync(NetworkStream stream, CancellationToken ct)
     {
         using var ms = new MemoryStream();
         var buf = new byte[4096];
@@ -521,15 +626,18 @@ public sealed class YouTubeLoungeReceiverService : IDisposable
             if (ms.Length > 65536) break;
         }
 
-        if (ms.Length == 0) return ("", "", "");
+        if (ms.Length == 0) return ("", "", "", false);
 
         string rawHeaders = headerEnd >= 0
             ? Encoding.ASCII.GetString(ms.GetBuffer(), 0, headerEnd - 4)
             : Encoding.ASCII.GetString(ms.GetBuffer(), 0, (int)ms.Length);
 
-        string firstLine = rawHeaders.Split("\r\n")[0];
+        var headerLines = rawHeaders.Split("\r\n");
+        string firstLine = headerLines[0];
         var parts = firstLine.Split(' ');
-        if (parts.Length < 2) return ("", "", "");
+        if (parts.Length < 2) return ("", "", "", false);
+
+        bool hasOrigin = headerLines.Skip(1).Any(l => l.StartsWith("Origin:", StringComparison.OrdinalIgnoreCase));
 
         string body = string.Empty;
         if (headerEnd >= 0 && ms.Length > headerEnd)
@@ -538,7 +646,7 @@ public sealed class YouTubeLoungeReceiverService : IDisposable
             body = Encoding.UTF8.GetString(ms.GetBuffer(), headerEnd, bodyLen);
         }
 
-        return (parts[0].ToUpperInvariant(), parts[1], body);
+        return (parts[0].ToUpperInvariant(), parts[1], body, hasOrigin);
     }
 
     private static Dictionary<string, string> ParseQueryString(string raw)
@@ -658,12 +766,15 @@ public sealed class YouTubeLoungeReceiverService : IDisposable
 
     private static void Log(string message)
     {
+        System.Diagnostics.Debug.WriteLine($"[Lounge] {message}");
+#if DEBUG
         try
         {
             var path = Path.Combine(Path.GetTempPath(), "ytm_lounge_log.txt");
             File.AppendAllText(path, $"[{DateTime.Now:HH:mm:ss.fff}] {message}\n");
         }
         catch { }
+#endif
     }
 
     public void Dispose()
@@ -673,6 +784,8 @@ public sealed class YouTubeLoungeReceiverService : IDisposable
         Stop();
         _ytMusicSession.Dispose();
         _ytSession.Dispose();
+        _dialConnLimit.Dispose();
+        _pairingConfirmLock.Dispose();
     }
 
     /// <summary>
@@ -835,7 +948,7 @@ public sealed class YouTubeLoungeReceiverService : IDisposable
                 _screenId = await GenerateNewScreenIdAsync(ct);
                 if (string.IsNullOrWhiteSpace(_screenId)) return false;
                 Preferences.Default.Set(scrKey, _screenId);
-                Log($"[LoungeReceiver][{ClientKey}] Vygenerováno nové screen_id: {_screenId}");
+                Log($"[LoungeReceiver][{ClientKey}] Vygenerováno nové screen_id.");
             }
 
             _loungeToken = await FetchLoungeTokenAsync(_screenId, ct);
@@ -895,7 +1008,7 @@ public sealed class YouTubeLoungeReceiverService : IDisposable
                 if (!string.IsNullOrWhiteSpace(raw))
                 {
                     PairingCode = FormatPairingCode(raw);
-                    Log($"[LoungeReceiver][{ClientKey}] Párovací kód TV ({_owner.ScreenName}, theme={Theme}): {PairingCode}");
+                    Log($"[LoungeReceiver][{ClientKey}] Párovací kód TV obnoven (theme={Theme}).");
                 }
             }
             else
@@ -940,7 +1053,7 @@ public sealed class YouTubeLoungeReceiverService : IDisposable
                 return false;
             }
 
-            Log($"[LoungeReceiver][{ClientKey}] Bind OK (theme={Theme}, SID={_sid}, AID={_lastAid})");
+            Log($"[LoungeReceiver][{ClientKey}] Bind OK (theme={Theme}, AID={_lastAid})");
             return true;
         }
 
@@ -1008,7 +1121,7 @@ public sealed class YouTubeLoungeReceiverService : IDisposable
                             break;
                         }
 
-                        Log($"[LoungeReceiver][{ClientKey}] GET RPC stream otevřen (SID={_sid}, AID={_lastAid})");
+                        Log($"[LoungeReceiver][{ClientKey}] GET RPC stream otevřen (AID={_lastAid})");
                         backoffMs = 2000;
                         using var stream = await streamResp.Content.ReadAsStreamAsync(ct);
                         using var reader = new StreamReader(stream, Encoding.UTF8);
@@ -1248,17 +1361,21 @@ public sealed class YouTubeLoungeReceiverService : IDisposable
                 case "setPlaylist":
                 case "updatePlaylist":
                     {
+                        string? rawVideoId = data?["videoId"]?.ToString();
                         var cmd = new LoungeRemoteCommand
                         {
                             Type = cmdType == "updatePlaylist" ? LoungeCommandType.UpdatePlaylist : LoungeCommandType.SetPlaylist,
-                            VideoId = data?["videoId"]?.ToString(),
+                            VideoId = SecurityValidators.IsValidVideoId(rawVideoId) ? rawVideoId : null,
                             PlaylistId = data?["listId"]?.ToString()
                         };
 
                         string? videoIdsStr = data?["videoIds"]?.ToString();
                         if (!string.IsNullOrWhiteSpace(videoIdsStr))
                         {
-                            cmd.VideoIds = videoIdsStr.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
+                            cmd.VideoIds = videoIdsStr
+                                .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                                .Where(SecurityValidators.IsValidVideoId)
+                                .ToList();
                         }
                         if (int.TryParse(data?["currentIndex"]?.ToString(), out int curIdx))
                         {
@@ -1278,7 +1395,12 @@ public sealed class YouTubeLoungeReceiverService : IDisposable
                             _owner._lastCurrentIndex = cmd.CurrentIndex;
                         }
 
-                        Log($"[LoungeReceiver][{ClientKey}] Příkaz {cmdType}: videoId={cmd.VideoId}, listId={cmd.PlaylistId}, count={cmd.VideoIds.Count}, idx={cmd.CurrentIndex}");
+                        if (string.IsNullOrWhiteSpace(cmd.VideoId) && cmd.VideoIds.Count == 0)
+                        {
+                            break;
+                        }
+
+                        Log($"[LoungeReceiver][{ClientKey}] Příkaz {cmdType}: count={cmd.VideoIds.Count}, idx={cmd.CurrentIndex}");
                         _owner.OnSessionCommand(this, cmd);
                     }
                     break;
@@ -1327,9 +1449,9 @@ public sealed class YouTubeLoungeReceiverService : IDisposable
                 case "addVideo":
                     {
                         string? vid = data?["videoId"]?.ToString();
-                        if (!string.IsNullOrWhiteSpace(vid))
+                        if (SecurityValidators.IsValidVideoId(vid))
                         {
-                            Log($"[LoungeReceiver][{ClientKey}] Příkaz addVideo: {vid}");
+                            Log($"[LoungeReceiver][{ClientKey}] Příkaz addVideo");
                             _owner.OnSessionCommand(this, new LoungeRemoteCommand { Type = LoungeCommandType.AddVideo, VideoId = vid });
                         }
                     }
@@ -1338,7 +1460,7 @@ public sealed class YouTubeLoungeReceiverService : IDisposable
                 case "removeVideo":
                     {
                         string? vid = data?["videoId"]?.ToString();
-                        if (!string.IsNullOrWhiteSpace(vid))
+                        if (SecurityValidators.IsValidVideoId(vid))
                         {
                             _owner.OnSessionCommand(this, new LoungeRemoteCommand { Type = LoungeCommandType.RemoveVideo, VideoId = vid });
                         }

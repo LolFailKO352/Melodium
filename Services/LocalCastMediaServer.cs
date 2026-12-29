@@ -14,11 +14,16 @@ namespace Melodium.Services;
 /// <summary>
 /// Lehký lokální HTTP/1.1 media server (TcpListener bez potřeby administrátorských práv / netsh)
 /// s plnou podporou HTTP Range (206 Partial Content) pro spolehlivé přehrávání a přetáčení
-/// skladeb z lokální AudioCache na Google Nest / Google Home a dalších Cast reproduktorech v LAN síti.
+/// skladeb z lokální AudioCache na Google Nest / Google Home a dalších Cast/DLNA reproduktorech v LAN síti.
+/// Přístup je omezen na soukromou LAN síť / IP připojeného zařízení, limit souběžných spojení a časový limit hlaviček.
 /// </summary>
 public sealed class LocalCastMediaServer : IDisposable
 {
-    private readonly ConcurrentDictionary<string, (string FilePath, string ContentType)> _registeredFiles = new(StringComparer.Ordinal);
+    private readonly record struct RegisteredMedia(string FilePath, string ContentType, IPAddress? AllowedClientIp);
+
+    private readonly ConcurrentDictionary<string, RegisteredMedia> _registeredFiles = new(StringComparer.Ordinal);
+    private readonly SemaphoreSlim _connectionLimit = new(8, 8);
+    private readonly object _lifecycleLock = new();
     private TcpListener? _listener;
     private CancellationTokenSource? _cts;
     private int _port;
@@ -28,14 +33,34 @@ public sealed class LocalCastMediaServer : IDisposable
 
     public void EnsureStarted()
     {
-        if (_listener != null) return;
+        lock (_lifecycleLock)
+        {
+            if (_disposed || _listener != null) return;
 
-        _listener = new TcpListener(IPAddress.Any, 0);
-        _listener.Start();
-        _port = ((IPEndPoint)_listener.LocalEndpoint).Port;
-        _cts = new CancellationTokenSource();
+            _listener = new TcpListener(IPAddress.Any, 0);
+            _listener.Start();
+            _port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            _cts = new CancellationTokenSource();
 
-        _ = AcceptLoopAsync(_cts.Token);
+            _ = AcceptLoopAsync(_listener, _cts.Token);
+        }
+    }
+
+    /// <summary>
+    /// Zastaví lokální media server a vymaže registrované tokeny po odpojení Cast/DLNA zařízení.
+    /// </summary>
+    public void StopAndClear()
+    {
+        lock (_lifecycleLock)
+        {
+            _registeredFiles.Clear();
+            try { _cts?.Cancel(); } catch { }
+            try { _listener?.Stop(); } catch { }
+            try { _cts?.Dispose(); } catch { }
+            _cts = null;
+            _listener = null;
+            _port = 0;
+        }
     }
 
     public string RegisterFileAndGetUrl(string filePath, string? targetDeviceIp = null)
@@ -61,30 +86,61 @@ public sealed class LocalCastMediaServer : IDisposable
             }
         }
 
+        IPAddress? allowedIp = null;
+        if (!string.IsNullOrWhiteSpace(targetDeviceIp) &&
+            IPAddress.TryParse(targetDeviceIp.Trim(), out var parsedIp) &&
+            SecurityValidators.IsPrivateLanIpv4(parsedIp))
+        {
+            allowedIp = parsedIp.IsIPv4MappedToIPv6 ? parsedIp.MapToIPv4() : parsedIp;
+        }
+
         string token = Guid.NewGuid().ToString("N") + ext;
-        _registeredFiles[token] = (filePath, contentType);
+        _registeredFiles[token] = new RegisteredMedia(filePath, contentType, allowedIp);
 
         string lanIp = GetBestLanIpv4(targetDeviceIp);
         return $"http://{lanIp}:{_port}/media/{token}";
     }
 
-    private async Task AcceptLoopAsync(CancellationToken ct)
+    private async Task AcceptLoopAsync(TcpListener listener, CancellationToken ct)
     {
-        while (!ct.IsCancellationRequested && _listener != null)
+        while (!ct.IsCancellationRequested)
         {
             try
             {
-                var client = await _listener.AcceptTcpClientAsync(ct);
-                _ = HandleClientAsync(client, ct);
+                var client = await listener.AcceptTcpClientAsync(ct);
+                if (!_connectionLimit.Wait(0))
+                {
+                    try { client.Dispose(); } catch { }
+                    continue;
+                }
+
+                _ = HandleClientWithReleaseAsync(client, ct);
             }
             catch (OperationCanceledException)
             {
                 break;
             }
+            catch (ObjectDisposedException)
+            {
+                break;
+            }
             catch
             {
-                await Task.Delay(100, ct);
+                try { await Task.Delay(100, ct); } catch { break; }
             }
+        }
+    }
+
+    private async Task HandleClientWithReleaseAsync(TcpClient client, CancellationToken ct)
+    {
+        try
+        {
+            await HandleClientAsync(client, ct);
+        }
+        catch { }
+        finally
+        {
+            _connectionLimit.Release();
         }
     }
 
@@ -93,10 +149,20 @@ public sealed class LocalCastMediaServer : IDisposable
         using (client)
         {
             client.NoDelay = true;
-            client.ReceiveTimeout = 10000;
-            client.SendTimeout = 30000;
+
+            var remoteIp = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
+            if (remoteIp != null && remoteIp.IsIPv4MappedToIPv6) remoteIp = remoteIp.MapToIPv4();
+            if (remoteIp == null || (!SecurityValidators.IsPrivateLanIpv4(remoteIp) && !IPAddress.IsLoopback(remoteIp)))
+            {
+                return;
+            }
 
             using var stream = client.GetStream();
+
+            // Skutečný asynchronní timeout pro čtení HTTP hlaviček (Socket.ReceiveTimeout je u ReadAsync ignorován)
+            using var headerTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            headerTimeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
+
             var headerBytes = new MemoryStream();
             var buf = new byte[4096];
             int totalRead = 0;
@@ -104,7 +170,7 @@ public sealed class LocalCastMediaServer : IDisposable
 
             while (totalRead < 16384)
             {
-                int read = await stream.ReadAsync(buf, ct);
+                int read = await stream.ReadAsync(buf, headerTimeoutCts.Token);
                 if (read <= 0) return;
                 headerBytes.Write(buf, 0, read);
                 totalRead += read;
@@ -120,8 +186,13 @@ public sealed class LocalCastMediaServer : IDisposable
             if (parts.Length < 2) return;
 
             string method = parts[0].ToUpperInvariant();
-            string path = parts[1];
+            if (method != "GET" && method != "HEAD")
+            {
+                await WriteErrorAsync(stream, 405, "Method Not Allowed", ct);
+                return;
+            }
 
+            string path = parts[1];
             if (!path.StartsWith("/media/", StringComparison.Ordinal))
             {
                 await WriteErrorAsync(stream, 404, "Not Found", ct);
@@ -132,6 +203,13 @@ public sealed class LocalCastMediaServer : IDisposable
             if (!_registeredFiles.TryGetValue(token, out var entry) || !File.Exists(entry.FilePath))
             {
                 await WriteErrorAsync(stream, 404, "Not Found", ct);
+                return;
+            }
+
+            // Ověřit, že dotaz přichází z očekávané IP připojeného Cast/DLNA zařízení
+            if (entry.AllowedClientIp != null && !remoteIp.Equals(entry.AllowedClientIp))
+            {
+                await WriteErrorAsync(stream, 403, "Forbidden", ct);
                 return;
             }
 
@@ -180,7 +258,11 @@ public sealed class LocalCastMediaServer : IDisposable
             sb.Append("Accept-Ranges: bytes\r\n");
             sb.Append("transferMode.dlna.org: Streaming\r\n");
             sb.Append("contentFeatures.dlna.org: DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\r\n");
-            sb.Append("Access-Control-Allow-Origin: *\r\n");
+            // Chromecast Default Media Receiver (CC1AD845) vyžaduje CORS hlavičku; samotný přístup je omezen na IP cílového zařízení
+            if (entry.AllowedClientIp != null)
+            {
+                sb.Append("Access-Control-Allow-Origin: *\r\n");
+            }
             sb.Append("Connection: close\r\n\r\n");
 
             var respHeaders = Encoding.ASCII.GetBytes(sb.ToString());
@@ -203,7 +285,9 @@ public sealed class LocalCastMediaServer : IDisposable
                 int read = await fs.ReadAsync(sendBuf.AsMemory(0, toRead), ct);
                 if (read <= 0) break;
 
-                await stream.WriteAsync(sendBuf.AsMemory(0, read), ct);
+                using var writeTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                writeTimeoutCts.CancelAfter(TimeSpan.FromSeconds(30));
+                await stream.WriteAsync(sendBuf.AsMemory(0, read), writeTimeoutCts.Token);
                 remaining -= read;
             }
 
@@ -263,9 +347,7 @@ public sealed class LocalCastMediaServer : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        try { _cts?.Cancel(); } catch { }
-        try { _listener?.Stop(); } catch { }
-        _cts?.Dispose();
+        StopAndClear();
+        _connectionLimit.Dispose();
     }
 }
-

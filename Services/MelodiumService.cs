@@ -245,6 +245,71 @@ namespace Melodium.Services
                    responseText.Contains("\"status\":\"UNAUTHENTICATED\"", StringComparison.OrdinalIgnoreCase);
         }
 
+        private async Task<System.Net.Http.HttpResponseMessage> SendWithSafeTrustedRedirectsAsync(
+            System.Net.Http.HttpRequestMessage initialRequest,
+            CancellationToken cancellationToken)
+        {
+            var currentRequest = initialRequest;
+            for (int hop = 0; hop <= 2; hop++)
+            {
+                var response = await _httpClient.SendAsync(currentRequest, cancellationToken);
+                int status = (int)response.StatusCode;
+                if (hop < 2 &&
+                    (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) &&
+                    response.Headers.Location != null &&
+                    currentRequest.RequestUri != null)
+                {
+                    var nextUri = response.Headers.Location.IsAbsoluteUri
+                        ? response.Headers.Location
+                        : new Uri(currentRequest.RequestUri, response.Headers.Location);
+
+                    if (!SecurityValidators.IsTrustedYouTubeAuthUrl(nextUri.AbsoluteUri))
+                    {
+                        System.Diagnostics.Debug.WriteLine($"[Innertube Security] Zablokováno přesměrování na nedůvěryhodnou URL: {nextUri}");
+                        return response;
+                    }
+
+                    MergeResponseCookies(response);
+                    var nextMethod = (status == 307 || status == 308)
+                        ? currentRequest.Method
+                        : System.Net.Http.HttpMethod.Get;
+
+                    var nextRequest = new System.Net.Http.HttpRequestMessage(nextMethod, nextUri);
+                    foreach (var header in currentRequest.Headers)
+                    {
+                        nextRequest.Headers.TryAddWithoutValidation(header.Key, header.Value);
+                    }
+
+                    if (nextMethod == currentRequest.Method && currentRequest.Content != null)
+                    {
+                        byte[] payload = await currentRequest.Content.ReadAsByteArrayAsync(cancellationToken);
+                        var clonedContent = new System.Net.Http.ByteArrayContent(payload);
+                        foreach (var ch in currentRequest.Content.Headers)
+                        {
+                            clonedContent.Headers.TryAddWithoutValidation(ch.Key, ch.Value);
+                        }
+                        nextRequest.Content = clonedContent;
+                    }
+
+                    response.Dispose();
+                    if (!ReferenceEquals(currentRequest, initialRequest))
+                    {
+                        currentRequest.Dispose();
+                    }
+                    currentRequest = nextRequest;
+                    continue;
+                }
+
+                if (!ReferenceEquals(currentRequest, initialRequest))
+                {
+                    currentRequest.Dispose();
+                }
+                return response;
+            }
+
+            return await _httpClient.SendAsync(currentRequest, cancellationToken);
+        }
+
         public async Task<System.Text.Json.Nodes.JsonNode?> PostInnertubeAsync(string endpoint, object body, bool anonymous = false, bool allowAuthRetry = true, CancellationToken cancellationToken = default)
         {
             await EnsureInitializedAsync();
@@ -254,6 +319,12 @@ namespace Melodium.Services
                 string url = endpoint.StartsWith("http", StringComparison.OrdinalIgnoreCase) 
                     ? endpoint 
                     : $"https://music.youtube.com/youtubei/v1/{endpoint}";
+
+                if (!SecurityValidators.IsTrustedYouTubeAuthUrl(url))
+                {
+                    System.Diagnostics.Debug.WriteLine($"[Innertube Security] Odmítnut požadavek na nedůvěryhodnou URL: {url}");
+                    return null;
+                }
 
                 List<Cookie>? cookiesSnapshot = null;
                 if (!anonymous)
@@ -290,7 +361,7 @@ namespace Melodium.Services
                 string json = System.Text.Json.JsonSerializer.Serialize(body);
                 request.Content = new System.Net.Http.StringContent(json, System.Text.Encoding.UTF8, "application/json");
 
-                var response = await _httpClient.SendAsync(request, cancellationToken);
+                var response = await SendWithSafeTrustedRedirectsAsync(request, cancellationToken);
                 MergeResponseCookies(response);
 
                 string responseText = await response.Content.ReadAsStringAsync(cancellationToken);
@@ -449,6 +520,11 @@ namespace Melodium.Services
         {
             await EnsureInitializedAsync();
             if (string.IsNullOrWhiteSpace(url) || !HasAuthCookies) return false;
+            if (!SecurityValidators.IsTrustedYouTubeAuthUrl(url))
+            {
+                System.Diagnostics.Debug.WriteLine($"[SendAuthenticatedGetAsync] Odmítnuta nedůvěryhodná URL: {url}");
+                return false;
+            }
 
             try
             {
@@ -475,7 +551,7 @@ namespace Melodium.Services
                     request.Headers.TryAddWithoutValidation("Authorization", authHeader);
                 }
 
-                using var response = await _httpClient.SendAsync(request);
+                using var response = await SendWithSafeTrustedRedirectsAsync(request, CancellationToken.None);
                 MergeResponseCookies(response);
 
                 if ((response.StatusCode == HttpStatusCode.Unauthorized || response.StatusCode == HttpStatusCode.Forbidden) &&
@@ -960,7 +1036,7 @@ namespace Melodium.Services
                 string json = System.Text.Json.JsonSerializer.Serialize(body);
                 request.Content = new System.Net.Http.StringContent(json, System.Text.Encoding.UTF8, "application/json");
 
-                using var response = await _httpClient.SendAsync(request);
+                using var response = await SendWithSafeTrustedRedirectsAsync(request, CancellationToken.None);
                 MergeResponseCookies(response);
                 string responseText = await response.Content.ReadAsStringAsync();
 
@@ -1121,6 +1197,18 @@ namespace Melodium.Services
                 {
                     try 
                     {
+                        // Zabránit spuštění podstrčeného node.exe z aktuálního pracovního adresáře (CWD hijacking)
+                        string cwdNode = System.IO.Path.Combine(Environment.CurrentDirectory, "node.exe");
+                        if (System.IO.File.Exists(cwdNode) &&
+                            !string.Equals(
+                                System.IO.Path.GetFullPath(Environment.CurrentDirectory).TrimEnd('\\'),
+                                System.IO.Path.GetFullPath(AppContext.BaseDirectory).TrimEnd('\\'),
+                                StringComparison.OrdinalIgnoreCase))
+                        {
+                            System.Diagnostics.Debug.WriteLine("[PoToken] Přeskočeno: nalezen nedůvěryhodný node.exe v aktuálním pracovním adresáři.");
+                            return;
+                        }
+
                         var jsEnv = new YouTubeSessionGenerator.Js.Environments.NodeEnvironment();
                         var config = new YouTubeSessionConfig { JsEnvironment = jsEnv };
                         var creator = new YouTubeSessionCreator(config);
@@ -1212,6 +1300,7 @@ namespace Melodium.Services
                 var handler = new System.Net.Http.SocketsHttpHandler
                 {
                     UseCookies = false,
+                    AllowAutoRedirect = false,
                     PooledConnectionLifetime = TimeSpan.FromMinutes(15),
                     PooledConnectionIdleTimeout = TimeSpan.FromMinutes(2),
                     MaxConnectionsPerServer = 20,
@@ -2032,6 +2121,8 @@ namespace Melodium.Services
         private static void LogAudioService(string message)
         {
             var msg = $"[{DateTime.Now:HH:mm:ss.fff}] [MelodiumService] {message}\n";
+            System.Diagnostics.Debug.WriteLine(msg);
+#if DEBUG
             _ = Task.Run(() =>
             {
                 try
@@ -2041,6 +2132,7 @@ namespace Melodium.Services
                 }
                 catch { }
             });
+#endif
         }
 
         // --- Nové knihovní metody ---

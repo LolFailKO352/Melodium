@@ -3,6 +3,22 @@
 All notable changes to **Melodium** are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
+## [2.1.4] – 2026-12-29
+
+### 🔒 Security & Privacy Hardening
+- **Encrypted Session Storage**:
+  - Upgraded local credential and session storage to use Windows per-user encryption (DPAPI), with automatic seamless migration for existing signed-in users.
+- **Safer Auto-Updates**:
+  - Strengthened the built-in updater with cryptographic package integrity checks, stricter trusted-source validation, and cleaner MSI update launching.
+- **Local Network & Device Control Protection**:
+  - Added user confirmation when pairing new devices over the local network, tightened access controls for Cast/DLNA media streaming, and improved validation across network discovery and remote commands.
+- **General Privacy & Stability Improvements**:
+  - Reduced unnecessary temporary diagnostic logging in release builds, tightened sign-in browser restrictions, and added stricter input and media validation throughout the app.
+
+### 🛠️ Version & Installer Maintenance
+- Bumped application version to **2.1.4** (`2.1.4.0`) across `Melodium.csproj`, `app.manifest`, WiX MSI installer (`Package.wxs`), `build-installer.ps1`, and `UpdateService`.
+
+---
 ## [2.1.3] – 2026-12-28
 
 ### 🐛 Fix: Search Box Crash / Freeze When Clicking or Typing

@@ -16,6 +16,7 @@ using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Xml;
 using System.Xml.Linq;
 using Melodium.Models;
 
@@ -137,7 +138,12 @@ public sealed class GoogleCastService : IDisposable
         _loungeStreamHttp.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", ChromeUserAgent);
         _loungeStreamHttp.DefaultRequestHeaders.TryAddWithoutValidation("Origin", "https://www.youtube.com");
 
-        _lanHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+        var lanHandler = new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(2)
+        };
+        _lanHttp = new HttpClient(lanHandler) { Timeout = TimeSpan.FromSeconds(5) };
         _lanHttp.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "Windows/11 UPnP/1.1 Melodium/2.0");
     }
 
@@ -148,7 +154,7 @@ public sealed class GoogleCastService : IDisposable
         var result = new List<CastDeviceModel>();
         try
         {
-            string? json = Preferences.Default.Get<string?>(SavedLoungeTargetsKey, null);
+            string? json = SecureStorage.Default.GetAsync(SavedLoungeTargetsKey).GetAwaiter().GetResult();
             if (string.IsNullOrWhiteSpace(json)) return result;
             var saved = JsonSerializer.Deserialize<List<SavedLoungeTarget>>(json);
             if (saved == null) return result;
@@ -180,7 +186,7 @@ public sealed class GoogleCastService : IDisposable
         try
         {
             var list = new List<SavedLoungeTarget>();
-            string? existing = Preferences.Default.Get<string?>(SavedLoungeTargetsKey, null);
+            string? existing = SecureStorage.Default.GetAsync(SavedLoungeTargetsKey).GetAwaiter().GetResult();
             if (!string.IsNullOrWhiteSpace(existing))
             {
                 list = JsonSerializer.Deserialize<List<SavedLoungeTarget>>(existing) ?? new();
@@ -195,7 +201,7 @@ public sealed class GoogleCastService : IDisposable
             });
 
             if (list.Count > 10) list = list.Take(10).ToList();
-            Preferences.Default.Set(SavedLoungeTargetsKey, JsonSerializer.Serialize(list));
+            SecureStorage.Default.SetAsync(SavedLoungeTargetsKey, JsonSerializer.Serialize(list)).GetAwaiter().GetResult();
         }
         catch { }
     }
@@ -204,11 +210,11 @@ public sealed class GoogleCastService : IDisposable
     {
         try
         {
-            string? existing = Preferences.Default.Get<string?>(SavedLoungeTargetsKey, null);
+            string? existing = SecureStorage.Default.GetAsync(SavedLoungeTargetsKey).GetAwaiter().GetResult();
             if (string.IsNullOrWhiteSpace(existing)) return;
             var list = JsonSerializer.Deserialize<List<SavedLoungeTarget>>(existing) ?? new();
             list.RemoveAll(x => string.Equals(x.ScreenId, screenId, StringComparison.OrdinalIgnoreCase));
-            Preferences.Default.Set(SavedLoungeTargetsKey, JsonSerializer.Serialize(list));
+            SecureStorage.Default.SetAsync(SavedLoungeTargetsKey, JsonSerializer.Serialize(list)).GetAwaiter().GetResult();
         }
         catch { }
     }
@@ -232,7 +238,7 @@ public sealed class GoogleCastService : IDisposable
 
             if (!resp.IsSuccessStatusCode)
             {
-                Log($"[Xbox/TV Code] get_screen HTTP {(int)resp.StatusCode} pro kód {digits}");
+                Log($"[Xbox/TV Code] get_screen HTTP {(int)resp.StatusCode}");
                 return (false, null, "Kód TV nebyl rozpoznán nebo vypršel. Otevři na Xboxu YouTube → Nastavení → Propojit pomocí kódu TV.");
             }
 
@@ -332,7 +338,7 @@ public sealed class GoogleCastService : IDisposable
         ConcurrentDictionary<string, CastDeviceModel> discovered,
         CancellationToken ct)
     {
-        var locations = new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var locations = new ConcurrentDictionary<string, (string St, IPAddress ResponderIp)>(StringComparer.OrdinalIgnoreCase);
         try
         {
             using var udp = new UdpClient(AddressFamily.InterNetwork);
@@ -386,6 +392,10 @@ public sealed class GoogleCastService : IDisposable
                 }
                 catch { break; }
 
+                var responderIp = res.RemoteEndPoint.Address;
+                if (!SecurityValidators.IsPrivateLanIpv4(responderIp))
+                    continue;
+
                 string text = Encoding.ASCII.GetString(res.Buffer);
                 string? location = null;
                 string st = string.Empty;
@@ -397,41 +407,55 @@ public sealed class GoogleCastService : IDisposable
                         st = line.Substring("ST:".Length).Trim();
                 }
 
-                if (!string.IsNullOrWhiteSpace(location) && location.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+                // Ochrana proti SSRF: LOCATION musí mířit výhradně na privátní LAN IP stejného zařízení, které odpovědělo
+                if (!string.IsNullOrWhiteSpace(location) &&
+                    SecurityValidators.IsValidLanDeviceUrl(location, responderIp))
                 {
-                    locations.TryAdd(location, st);
+                    locations.TryAdd(location, (st, responderIp));
                 }
             }
         }
         catch { }
 
         string ownDialUuid = Preferences.Default.Get<string?>("LoungeDialUuid", null) ?? string.Empty;
-        var inspectTasks = locations.Select(kv => InspectSsdpLocationAsync(kv.Key, kv.Value, ownDialUuid, discovered, ct)).ToList();
+        var inspectTasks = locations.Select(kv => InspectSsdpLocationAsync(kv.Key, kv.Value.St, kv.Value.ResponderIp, ownDialUuid, discovered, ct)).ToList();
         await Task.WhenAll(inspectTasks);
     }
 
     private async Task InspectSsdpLocationAsync(
         string locationUrl,
         string st,
+        IPAddress responderIp,
         string ownDialUuid,
         ConcurrentDictionary<string, CastDeviceModel> discovered,
         CancellationToken ct)
     {
         try
         {
-            using var resp = await _lanHttp.GetAsync(locationUrl, ct);
+            if (!SecurityValidators.IsValidLanDeviceUrl(locationUrl, responderIp))
+                return;
+
+            using var resp = await _lanHttp.GetAsync(locationUrl, HttpCompletionOption.ResponseHeadersRead, ct);
             if (!resp.IsSuccessStatusCode) return;
 
             string? dialAppUrl = null;
             if (resp.Headers.TryGetValues("Application-URL", out var appUrls))
             {
-                dialAppUrl = appUrls.FirstOrDefault()?.Trim();
+                var candidateDial = appUrls.FirstOrDefault()?.Trim();
+                if (SecurityValidators.IsValidLanDeviceUrl(candidateDial, responderIp))
+                {
+                    dialAppUrl = candidateDial;
+                }
             }
 
-            string xmlText = await resp.Content.ReadAsStringAsync(ct);
+            string? xmlText = await SecurityValidators.ReadResponseStringWithLimitAsync(resp.Content, 262_144, ct);
             if (string.IsNullOrWhiteSpace(xmlText)) return;
 
-            var doc = XDocument.Parse(xmlText);
+            XDocument doc;
+            using (var reader = XmlReader.Create(new StringReader(xmlText), SecurityValidators.CreateSafeXmlReaderSettings()))
+            {
+                doc = XDocument.Load(reader);
+            }
             var deviceEl = doc.Descendants().FirstOrDefault(e => e.Name.LocalName.Equals("device", StringComparison.OrdinalIgnoreCase));
             if (deviceEl == null) return;
 
@@ -448,7 +472,9 @@ public sealed class GoogleCastService : IDisposable
 
             var baseUri = new Uri(locationUrl);
             string? urlBaseVal = doc.Descendants().FirstOrDefault(e => e.Name.LocalName.Equals("URLBase", StringComparison.OrdinalIgnoreCase))?.Value?.Trim();
-            if (!string.IsNullOrWhiteSpace(urlBaseVal) && Uri.TryCreate(urlBaseVal, UriKind.Absolute, out var parsedBase))
+            if (!string.IsNullOrWhiteSpace(urlBaseVal) &&
+                SecurityValidators.IsValidLanDeviceUrl(urlBaseVal, responderIp) &&
+                Uri.TryCreate(urlBaseVal, UriKind.Absolute, out var parsedBase))
             {
                 baseUri = parsedBase;
             }
@@ -466,6 +492,8 @@ public sealed class GoogleCastService : IDisposable
                 if (string.IsNullOrWhiteSpace(ctrlUrl)) continue;
 
                 string resolved = new Uri(baseUri, ctrlUrl).ToString();
+                if (!SecurityValidators.IsValidLanDeviceUrl(resolved, responderIp)) continue;
+
                 if (svcType.Contains("AVTransport", StringComparison.OrdinalIgnoreCase))
                     avTransportCtrl = resolved;
                 else if (svcType.Contains("RenderingControl", StringComparison.OrdinalIgnoreCase))
@@ -498,12 +526,15 @@ public sealed class GoogleCastService : IDisposable
                 if (!string.IsNullOrWhiteSpace(dialAppUrl))
                 {
                     string ytAppUrl = dialAppUrl.TrimEnd('/') + "/YouTube";
+                    if (!SecurityValidators.IsValidLanDeviceUrl(ytAppUrl, responderIp)) return;
+
                     try
                     {
-                        using var ytResp = await _lanHttp.GetAsync(ytAppUrl, ct);
+                        using var ytResp = await _lanHttp.GetAsync(ytAppUrl, HttpCompletionOption.ResponseHeadersRead, ct);
                         if (ytResp.IsSuccessStatusCode)
                         {
-                            string ytXml = await ytResp.Content.ReadAsStringAsync(ct);
+                            string? ytXml = await SecurityValidators.ReadResponseStringWithLimitAsync(ytResp.Content, 65_536, ct);
+                            if (string.IsNullOrWhiteSpace(ytXml)) return;
                             string? screenId = ExtractXmlLocalValue(ytXml, "screenId");
                             string id = $"dial-{(string.IsNullOrWhiteSpace(udn) ? $"{ip}:{port}" : udn)}";
                             discovered.TryAdd(id, new CastDeviceModel
@@ -520,7 +551,7 @@ public sealed class GoogleCastService : IDisposable
                                 HasVideoOut = true,
                                 HasAudioOut = true
                             });
-                            Log($"[SSDP DIAL] Nalezeno YouTube DIAL zařízení: {friendlyName} ({ip}), screenId={screenId ?? "(vyžaduje launch)"}");
+                            Log($"[SSDP DIAL] Nalezeno YouTube DIAL zařízení: {friendlyName} ({ip})");
                         }
                     }
                     catch { }
@@ -819,7 +850,12 @@ public sealed class GoogleCastService : IDisposable
 
     private async Task<bool> ConnectDlnaAsync(CastDeviceModel device, CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(device.DlnaAvTransportUrl)) return false;
+        if (!SecurityValidators.IsValidLanDeviceUrl(device.DlnaAvTransportUrl)) return false;
+        if (!string.IsNullOrWhiteSpace(device.DlnaRenderingControlUrl) &&
+            !SecurityValidators.IsValidLanDeviceUrl(device.DlnaRenderingControlUrl))
+        {
+            device.DlnaRenderingControlUrl = null;
+        }
 
         Log($"[DLNA] Připojuji se k {device.FriendlyName} ({device.DlnaAvTransportUrl})...");
         // Ověřit dostupnost AVTransport pomocí GetTransportInfo
@@ -855,9 +891,9 @@ public sealed class GoogleCastService : IDisposable
 
     private async Task<bool> ConnectDialYouTubeAsync(CastDeviceModel device, CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(device.DialApplicationUrl)) return false;
+        if (!SecurityValidators.IsValidLanDeviceUrl(device.DialApplicationUrl)) return false;
 
-        string ytUrl = device.DialApplicationUrl.TrimEnd('/') + "/YouTube";
+        string ytUrl = device.DialApplicationUrl!.TrimEnd('/') + "/YouTube";
         string? screenId = device.LoungeScreenId;
         string? loungeToken = null;
 
@@ -1023,6 +1059,7 @@ public sealed class GoogleCastService : IDisposable
         try { _connCts?.Cancel(); } catch { }
         try { _ssl?.Dispose(); } catch { }
         try { _tcp?.Dispose(); } catch { }
+        try { _mediaServer.StopAndClear(); } catch { }
 
         _connCts = null;
         _ssl = null;
@@ -1475,6 +1512,7 @@ public sealed class GoogleCastService : IDisposable
 
     private async Task<string?> SendSoapActionAsync(string controlUrl, string serviceType, string action, string bodyInnerXml, CancellationToken ct = default)
     {
+        if (!SecurityValidators.IsValidLanDeviceUrl(controlUrl)) return null;
         try
         {
             string envelope =
@@ -1488,13 +1526,13 @@ public sealed class GoogleCastService : IDisposable
             req.Headers.TryAddWithoutValidation("SOAPACTION", $"\"{serviceType}#{action}\"");
             req.Content = new StringContent(envelope, Encoding.UTF8, "text/xml");
 
-            using var resp = await _lanHttp.SendAsync(req, ct);
+            using var resp = await _lanHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
             if (!resp.IsSuccessStatusCode)
             {
                 Log($"[DLNA SOAP] {action} HTTP {(int)resp.StatusCode}");
                 return null;
             }
-            return await resp.Content.ReadAsStringAsync(ct);
+            return await SecurityValidators.ReadResponseStringWithLimitAsync(resp.Content, 131_072, ct);
         }
         catch (Exception ex)
         {
@@ -1509,7 +1547,8 @@ public sealed class GoogleCastService : IDisposable
     {
         try
         {
-            var doc = XDocument.Parse(xml);
+            using var reader = XmlReader.Create(new StringReader(xml), SecurityValidators.CreateSafeXmlReaderSettings(131_072));
+            var doc = XDocument.Load(reader);
             return doc.Descendants().FirstOrDefault(e => e.Name.LocalName.Equals(localName, StringComparison.OrdinalIgnoreCase))?.Value?.Trim();
         }
         catch { return null; }
@@ -2083,12 +2122,15 @@ public sealed class GoogleCastService : IDisposable
 
     private static void Log(string message)
     {
+        System.Diagnostics.Debug.WriteLine($"[Cast] {message}");
+#if DEBUG
         try
         {
             var path = Path.Combine(Path.GetTempPath(), "ytm_cast_log.txt");
             File.AppendAllText(path, $"[{DateTime.Now:HH:mm:ss.fff}] {message}\n");
         }
         catch { }
+#endif
     }
 
     public void Dispose()

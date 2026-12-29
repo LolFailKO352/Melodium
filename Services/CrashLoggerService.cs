@@ -34,6 +34,7 @@ namespace Melodium.Services
             TaskScheduler.UnobservedTaskException += (sender, args) =>
             {
                 LogCrash(args.Exception, "TaskScheduler.UnobservedTaskException", isTerminating: false);
+                args.SetObserved();
             };
         }
 

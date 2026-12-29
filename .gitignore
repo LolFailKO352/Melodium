@@ -19,8 +19,10 @@ mono_crash.*
 # Build results
 publish/
 *.msi
+*.wixpdb
 wix/Files.wxs
 .wix/
+.claude/
 [Dd]ebug/
 [Dd]ebugPublic/
 [Rr]elease/

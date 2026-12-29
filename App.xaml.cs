@@ -38,13 +38,6 @@ public partial class App : Application
             CrashLoggerService.LogCrash(e.Exception, "WinUI.UnhandledException");
             e.Handled = true;
         };
-
-        // Zachytit neošetřené výjimky z Tasků (např. z async void událostí)
-        TaskScheduler.UnobservedTaskException += (s, e) =>
-        {
-            CrashLoggerService.LogCrash(e.Exception, "TaskScheduler.UnobservedTaskException");
-            e.SetObserved();
-        };
     }
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)

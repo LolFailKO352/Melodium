@@ -8,20 +8,15 @@ namespace Melodium.Services;
 /// <summary>
 /// Převede fragmentovaný MP4 (DASH/fMP4, jak ho servíruje YouTube – itag 140)
 /// na surový AAC stream s ADTS hlavičkami (.aac).
-///
-/// Proč: Windows Media Foundation (a tím pádem NAudio MediaFoundationReader)
-/// neumí přehrát fragmentovaný MP4 ze souboru – přečte prázdnou tabulku samplů
-/// v <c>moov</c> a okamžitě skončí. ADTS AAC ale MF přehraje bez problému.
-///
-/// Algoritmus (ověřený na reálných souborech – počet samplů přesně odpovídá délce):
-///  1) z <c>moov/trak/.../stsd/mp4a/esds</c> se vyčte AudioSpecificConfig
-///     (profil, index vzorkovací frekvence, počet kanálů),
-///  2) projdou se všechny <c>moof</c> fragmenty; z <c>tfhd</c>/<c>trun</c> se zjistí
-///     velikosti samplů a offset dat (vůči začátku <c>moof</c>),
-///  3) každý sample (jeden AAC frame) se zabalí do 7bajtové ADTS hlavičky.
+/// Obsahuje striktní kontroly mezí a velikostních limitů proti poškozeným/podvrženým souborům.
 /// </summary>
 public static class FragmentedMp4Demuxer
 {
+    private const long MaxSourceFileBytes = 250L * 1024 * 1024; // 250 MB
+    private const long MaxOutputBytes = 300L * 1024 * 1024;     // 300 MB
+    private const uint MaxSamplesPerTrun = 500_000;
+    private const uint MaxSingleSampleBytes = 1024 * 1024;      // 1 MB / AAC frame
+
     /// <summary>Vrací true, pokud soubor obsahuje fragmenty (moof) = je potřeba demux.</summary>
     public static bool IsFragmented(byte[] data)
     {
@@ -39,6 +34,12 @@ public static class FragmentedMp4Demuxer
     /// </summary>
     public static string DemuxToAacFile(string sourcePath)
     {
+        var fi = new FileInfo(sourcePath);
+        if (!fi.Exists || fi.Length <= 0 || fi.Length > MaxSourceFileBytes)
+        {
+            throw new InvalidDataException("Zdrojový MP4 soubor je neplatný nebo překračuje povolenou velikost.");
+        }
+
         var data = File.ReadAllBytes(sourcePath);
         if (!IsFragmented(data))
             return sourcePath;
@@ -47,61 +48,123 @@ public static class FragmentedMp4Demuxer
             ?? throw new InvalidDataException("Nepodařilo se přečíst AudioSpecificConfig (esds).");
 
         var outPath = Path.ChangeExtension(sourcePath, ".aac");
-        using var fs = new FileStream(outPath, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 16);
+        long totalWritten = 0;
 
-        var adts = new byte[7];
-        foreach (var (type, off, hdr, size) in Boxes(data, 0, data.Length))
+        try
         {
-            if (type != "moof") continue;
-            int moofStart = off;
-            int moofEnd = off + size;
+            using var fs = new FileStream(outPath, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 16);
 
-            var traf = Find(data, off + hdr, moofEnd, "traf");
-            if (traf is null) continue;
-            var (trafStart, trafEnd) = traf.Value;
-
-            uint defaultSampleSize = 0;
-            long baseOffset = moofStart; // default-base-is-moof (standard u CMAF/DASH)
-
-            // tfhd – výchozí hodnoty
-            var tfhd = Find(data, trafStart, trafEnd, "tfhd");
-            if (tfhd is { } t)
+            var adts = new byte[7];
+            foreach (var (type, off, hdr, size) in Boxes(data, 0, data.Length))
             {
-                int p = t.start;
-                uint flags = ReadU32(data, p) & 0xFFFFFF;
-                p += 4 + 4; // version/flags + track_ID
-                if ((flags & 0x000001) != 0) { baseOffset = (long)ReadU64(data, p); p += 8; }
-                if ((flags & 0x000002) != 0) p += 4;
-                if ((flags & 0x000008) != 0) p += 4;
-                if ((flags & 0x000010) != 0) { defaultSampleSize = ReadU32(data, p); p += 4; }
+                if (type != "moof") continue;
+                int moofStart = off;
+                int moofEnd = off + size;
+                if (moofEnd > data.Length) break;
+
+                var traf = Find(data, off + hdr, moofEnd, "traf");
+                if (traf is null) continue;
+                var (trafStart, trafEnd) = traf.Value;
+
+                uint defaultSampleSize = 0;
+                long baseOffset = moofStart; // default-base-is-moof (standard u CMAF/DASH)
+
+                // tfhd – výchozí hodnoty
+                var tfhd = Find(data, trafStart, trafEnd, "tfhd");
+                if (tfhd is { } t && t.start + 8 <= t.end)
+                {
+                    int p = t.start;
+                    uint flags = ReadU32(data, p) & 0xFFFFFF;
+                    p += 8; // version/flags + track_ID
+                    if ((flags & 0x000001) != 0)
+                    {
+                        if (p + 8 > t.end) continue;
+                        baseOffset = (long)ReadU64(data, p);
+                        p += 8;
+                    }
+                    if ((flags & 0x000002) != 0) p += 4;
+                    if ((flags & 0x000008) != 0) p += 4;
+                    if ((flags & 0x000010) != 0)
+                    {
+                        if (p + 4 > t.end) continue;
+                        defaultSampleSize = ReadU32(data, p);
+                        p += 4;
+                    }
+                }
+
+                // trun – velikosti samplů + offset dat
+                var trun = Find(data, trafStart, trafEnd, "trun");
+                if (trun is null || trun.Value.start + 8 > trun.Value.end) continue;
+                int q = trun.Value.start;
+                int trunEnd = trun.Value.end;
+                uint trunFlags = ReadU32(data, q) & 0xFFFFFF;
+                q += 4;
+                uint sampleCount = ReadU32(data, q);
+                q += 4;
+
+                if (sampleCount > MaxSamplesPerTrun)
+                    throw new InvalidDataException("MP4 fragment obsahuje neplatný počet samplů.");
+
+                int dataOffset = 0;
+                if ((trunFlags & 0x000001) != 0)
+                {
+                    if (q + 4 > trunEnd) continue;
+                    dataOffset = ReadI32(data, q);
+                    q += 4;
+                }
+                if ((trunFlags & 0x000004) != 0)
+                {
+                    if (q + 4 > trunEnd) continue;
+                    q += 4; // first-sample-flags
+                }
+
+                long cur = baseOffset + dataOffset;
+                for (uint i = 0; i < sampleCount; i++)
+                {
+                    if ((trunFlags & 0x000100) != 0)
+                    {
+                        if (q + 4 > trunEnd) break;
+                        q += 4; // sample-duration
+                    }
+                    uint sampleSize = defaultSampleSize;
+                    if ((trunFlags & 0x000200) != 0)
+                    {
+                        if (q + 4 > trunEnd) break;
+                        sampleSize = ReadU32(data, q);
+                        q += 4;
+                    }
+                    if ((trunFlags & 0x000400) != 0)
+                    {
+                        if (q + 4 > trunEnd) break;
+                        q += 4; // sample-flags
+                    }
+                    if ((trunFlags & 0x000800) != 0)
+                    {
+                        if (q + 4 > trunEnd) break;
+                        q += 4; // composition-time-offset
+                    }
+
+                    if (sampleSize == 0 || sampleSize > MaxSingleSampleBytes)
+                        throw new InvalidDataException("Neplatná velikost audio samplu v MP4.");
+                    if (cur < 0 || cur + sampleSize > data.Length)
+                        throw new InvalidDataException("Offset audio samplu v MP4 přesahuje délku souboru.");
+
+                    int frameLen = (int)sampleSize + 7;
+                    totalWritten += frameLen;
+                    if (totalWritten > MaxOutputBytes)
+                        throw new InvalidDataException("Demuxovaný AAC soubor překročil povolenou velikost.");
+
+                    WriteAdtsHeader(adts, frameLen, profile, freqIndex, channels);
+                    fs.Write(adts, 0, 7);
+                    fs.Write(data, (int)cur, (int)sampleSize);
+                    cur += sampleSize;
+                }
             }
-
-            // trun – velikosti samplů + offset dat
-            var trun = Find(data, trafStart, trafEnd, "trun");
-            if (trun is null) continue;
-            int q = trun.Value.start;
-            uint trunFlags = ReadU32(data, q) & 0xFFFFFF;
-            q += 4;
-            uint sampleCount = ReadU32(data, q); q += 4;
-            int dataOffset = 0;
-            if ((trunFlags & 0x000001) != 0) { dataOffset = ReadI32(data, q); q += 4; }
-            if ((trunFlags & 0x000004) != 0) q += 4; // first-sample-flags
-
-            long cur = baseOffset + dataOffset;
-            for (uint i = 0; i < sampleCount; i++)
-            {
-                if ((trunFlags & 0x000100) != 0) q += 4;            // sample-duration
-                uint sampleSize = defaultSampleSize;
-                if ((trunFlags & 0x000200) != 0) { sampleSize = ReadU32(data, q); q += 4; }
-                if ((trunFlags & 0x000400) != 0) q += 4;            // sample-flags
-                if ((trunFlags & 0x000800) != 0) q += 4;            // composition-time-offset
-
-                int frameLen = (int)sampleSize + 7;
-                WriteAdtsHeader(adts, frameLen, profile, freqIndex, channels);
-                fs.Write(adts, 0, 7);
-                fs.Write(data, (int)cur, (int)sampleSize);
-                cur += sampleSize;
-            }
+        }
+        catch
+        {
+            try { if (File.Exists(outPath)) File.Delete(outPath); } catch { }
+            throw;
         }
 
         return outPath;
@@ -122,26 +185,27 @@ public static class FragmentedMp4Demuxer
     private static (int profile, int freqIndex, int channels)? ReadAudioConfig(byte[] data)
     {
         var stsd = FindPath(data, 0, data.Length, "moov", "trak", "mdia", "minf", "stbl", "stsd");
-        if (stsd is null) return null;
+        if (stsd is null || stsd.Value.start + 8 > stsd.Value.end) return null;
 
         // stsd: 4 (version/flags) + 4 (entry_count) -> vnořené entry (mp4a)
         var mp4a = Find(data, stsd.Value.start + 8, stsd.Value.end, "mp4a");
-        if (mp4a is null) return null;
+        if (mp4a is null || mp4a.Value.start + 28 > mp4a.Value.end) return null;
 
         // mp4a sample entry: 28 bajtů hlavičky před vnořeným esds
         var esds = Find(data, mp4a.Value.start + 28, mp4a.Value.end, "esds");
         if (esds is null) return null;
 
+        int end = esds.Value.end;
         int p = esds.Value.start + 4; // přeskoč version/flags
-        if (data[p++] != 0x03) return null;       // ES_Descriptor
-        ReadDescLen(data, ref p);
-        p += 3;                                     // ES_ID(2) + flags(1)
-        if (data[p++] != 0x04) return null;        // DecoderConfigDescriptor
-        ReadDescLen(data, ref p);
-        p += 1 + 1 + 3 + 4 + 4;                     // objType + streamType + bufferSize(3) + max(4) + avg(4)
-        if (data[p++] != 0x05) return null;        // DecoderSpecificInfo
-        int ascLen = ReadDescLen(data, ref p);
-        if (ascLen < 2) return null;
+        if (p >= end || data[p++] != 0x03) return null;          // ES_Descriptor
+        if (!TryReadDescLen(data, ref p, end, out _)) return null;
+        p += 3;                                                   // ES_ID(2) + flags(1)
+        if (p >= end || data[p++] != 0x04) return null;          // DecoderConfigDescriptor
+        if (!TryReadDescLen(data, ref p, end, out _)) return null;
+        p += 1 + 1 + 3 + 4 + 4;                                   // objType + streamType + bufferSize(3) + max(4) + avg(4)
+        if (p >= end || data[p++] != 0x05) return null;          // DecoderSpecificInfo
+        if (!TryReadDescLen(data, ref p, end, out int ascLen)) return null;
+        if (ascLen < 2 || p + 2 > end) return null;
 
         // AudioSpecificConfig: 5 bit AOT, 4 bit freqIndex, 4 bit channelConfig
         int b0 = data[p], b1 = data[p + 1];
@@ -151,16 +215,17 @@ public static class FragmentedMp4Demuxer
         return (aot - 1, freqIndex, channels);
     }
 
-    private static int ReadDescLen(byte[] data, ref int p)
+    private static bool TryReadDescLen(byte[] data, ref int p, int end, out int len)
     {
-        int len = 0;
-        while (true)
+        len = 0;
+        for (int i = 0; i < 4; i++)
         {
+            if (p >= end) return false;
             int c = data[p++];
             len = (len << 7) | (c & 0x7F);
-            if ((c & 0x80) == 0) break;
+            if ((c & 0x80) == 0) return true;
         }
-        return len;
+        return false;
     }
 
     // ---- pomocné: procházení MP4 boxů ----
@@ -168,13 +233,23 @@ public static class FragmentedMp4Demuxer
     private static IEnumerable<(string type, int off, int hdr, int size)> Boxes(byte[] data, int start, int end)
     {
         int off = start;
-        while (off + 8 <= end)
+        int guard = 0;
+        while (off + 8 <= end && guard++ < 100_000)
         {
             long size = ReadU32(data, off);
             int hdr = 8;
-            if (size == 1) { size = (long)ReadU64(data, off + 8); hdr = 16; }
-            else if (size == 0) { size = end - off; }
-            if (size < hdr || off + size > end) yield break;
+            if (size == 1)
+            {
+                if (off + 16 > end) yield break;
+                size = (long)ReadU64(data, off + 8);
+                hdr = 16;
+            }
+            else if (size == 0)
+            {
+                size = end - off;
+            }
+
+            if (size < hdr || size > int.MaxValue || off + size > end) yield break;
 
             string type = System.Text.Encoding.ASCII.GetString(data, off + 4, 4);
             yield return (type, off, hdr, (int)size);

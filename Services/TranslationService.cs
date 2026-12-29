@@ -466,11 +466,14 @@ public class TranslationService
         if (string.IsNullOrWhiteSpace(targetLanguageCode))
             return new Dictionary<string, string>(English);
 
-        string lang = targetLanguageCode.ToLowerInvariant();
+        string lang = targetLanguageCode.Trim().ToLowerInvariant();
         if (lang.Length > 2 && lang.Contains('-'))
         {
             lang = lang.Split('-')[0];
         }
+
+        if (!SecurityValidators.IsValidLanguageCode(lang))
+            return new Dictionary<string, string>(English);
 
         // 1. Okamžitý návrat vestavěných slovníků (0ms, 100% spolehlivost)
         if (lang == "en") return new Dictionary<string, string>(English);
@@ -479,6 +482,8 @@ public class TranslationService
 
         // 2. Kontrola trvalé diskové mezipaměti (rychlé načtení < 5ms)
         string cacheFile = Path.Combine(TranslationsCacheDir, $"{lang}.json");
+        if (!SecurityValidators.IsPathInsideDirectory(cacheFile, TranslationsCacheDir))
+            return new Dictionary<string, string>(English);
         try
         {
             if (File.Exists(cacheFile))

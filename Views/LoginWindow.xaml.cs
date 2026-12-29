@@ -84,6 +84,25 @@ public sealed partial class LoginWindow : Window
 
             LoginWebView.CoreWebView2.Settings.IsStatusBarEnabled = false;
             LoginWebView.CoreWebView2.Settings.AreDevToolsEnabled = false;
+            LoginWebView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = false;
+            LoginWebView.CoreWebView2.Settings.IsPasswordAutosaveEnabled = false;
+            LoginWebView.CoreWebView2.Settings.IsGeneralAutofillEnabled = false;
+
+            // Povolit pouze šifrovanou HTTPS navigaci (a about:blank) — brání file://, http://, javascript: a UNC únikům
+            LoginWebView.CoreWebView2.NavigationStarting += (_, navArgs) =>
+            {
+                if (string.IsNullOrWhiteSpace(navArgs.Uri) ||
+                    navArgs.Uri.Equals("about:blank", StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
+
+                if (!Uri.TryCreate(navArgs.Uri, UriKind.Absolute, out var uri) ||
+                    !uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+                {
+                    navArgs.Cancel = true;
+                }
+            };
 
             LoginWebView.Source = new Uri("https://music.youtube.com/");
             LoginWebView.Visibility = Visibility.Visible;

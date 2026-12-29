@@ -3,7 +3,7 @@
      xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
 
   <?ifndef ProductVersion?>
-    <?define ProductVersion = "2.1.3.0" ?>
+    <?define ProductVersion = "2.1.4.0" ?>
   <?endif?>
 
   <Package Name="Melodium"
@@ -107,11 +107,6 @@
       <!-- Registrace informací o instalaci a verzi do registru pro budoucí kontroly a aktualizace -->
       <Component Id="RegistryVersionInfo" Directory="INSTALLFOLDER" Guid="A3E87920-5612-4D3E-91C0-33E59C77521F">
         <RegistryKey Root="HKLM" Key="Software\Deeemon\Melodium">
-          <RegistryValue Name="Installed" Type="integer" Value="1" />
-          <RegistryValue Name="Version" Type="string" Value="$(var.ProductVersion)" />
-          <RegistryValue Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" />
-        </RegistryKey>
-        <RegistryKey Root="HKCU" Key="Software\Deeemon\Melodium">
           <RegistryValue Name="Installed" Type="integer" Value="1" KeyPath="yes" />
           <RegistryValue Name="Version" Type="string" Value="$(var.ProductVersion)" />
           <RegistryValue Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" />

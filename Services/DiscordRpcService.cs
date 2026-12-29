@@ -20,14 +20,16 @@ namespace Melodium.Services
 
         private static void RpcLog(string message)
         {
+            var msg = $"[{DateTime.Now:HH:mm:ss.fff}] [DiscordRPC] {message}\n";
+            System.Diagnostics.Debug.WriteLine(msg);
+#if DEBUG
             try
             {
-                var msg = $"[{DateTime.Now:HH:mm:ss.fff}] [DiscordRPC] {message}\n";
                 var logPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "ytm_discord_log.txt");
                 System.IO.File.AppendAllText(logPath, msg);
-                System.Diagnostics.Debug.WriteLine(msg);
             }
             catch { }
+#endif
         }
 
         public void Initialize()

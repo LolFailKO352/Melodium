@@ -23,18 +23,18 @@ public class SearchSuggestionModel
     public string? ThumbnailUrl { get; set; }
 
     /// <summary>
-    /// Bezpečně vrací ImageSource z ThumbnailUrl, nebo null pokud je URL neplatná.
-    /// Zabraňuje ArgumentException v XAML bindingu při nevalidním URI.
+    /// Bezpečně vrací ImageSource z ThumbnailUrl (pouze HTTP/HTTPS mimo lokální/UNC cesty),
+    /// nebo null pokud je URL neplatná. Zabraňuje ArgumentException v XAML bindingu i UNC/file:// úniku.
     /// </summary>
     public ImageSource? ThumbnailImage
     {
         get
         {
-            if (string.IsNullOrWhiteSpace(ThumbnailUrl)) return null;
+            if (!Melodium.Services.SecurityValidators.TryNormalizeSafeHttpImageUrl(ThumbnailUrl, out var safeUri) || safeUri == null)
+                return null;
             try
             {
-                var uri = new Uri(ThumbnailUrl, UriKind.Absolute);
-                return new BitmapImage(uri);
+                return new BitmapImage(safeUri);
             }
             catch
             {

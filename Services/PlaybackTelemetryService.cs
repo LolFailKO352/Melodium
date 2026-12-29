@@ -402,12 +402,15 @@ public class PlaybackTelemetryService
 
     private static void Log(string message)
     {
+        System.Diagnostics.Debug.WriteLine(message);
+#if DEBUG
         try
         {
             var path = Path.Combine(Path.GetTempPath(), "ytm_telemetry_log.txt");
             File.AppendAllText(path, $"[{DateTime.Now:HH:mm:ss.fff}] {message}\n");
         }
         catch { }
+#endif
     }
 }
 
